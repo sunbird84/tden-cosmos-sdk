@@ -1,69 +1,30 @@
-<div align="center">
-  <h1> Cosmos SDK </h1>
-</div>
+# tden-cosmos-sdk
 
-![banner](docs/static/img/banner.jpg)
+[简体中文](README.zh.md) · English
 
-<div align="center">
-  <a href="https://github.com/cosmos/cosmos-sdk/blob/main/LICENSE">
-    <img alt="License: Apache-2.0" src="https://img.shields.io/github/license/cosmos/cosmos-sdk.svg" />
-  </a>
-  <a href="https://pkg.go.dev/github.com/cosmos/cosmos-sdk">
-    <img src="https://pkg.go.dev/badge/github.com/cosmos/cosmos-sdk.svg" alt="Go Reference">
-  </a>
-  <a href="https://goreportcard.com/report/github.com/cosmos/cosmos-sdk">
-    <img alt="Go report card" src="https://goreportcard.com/badge/github.com/cosmos/cosmos-sdk" />
-  </a>
-  <a href="https://sonarcloud.io/summary/overall?id=cosmos_cosmos-sdk">
-    <img alt="Code Coverage" src="https://sonarcloud.io/api/project_badges/measure?project=cosmos_cosmos-sdk&metric=coverage" />
-  </a>
-  <a href="https://sonarcloud.io/summary/overall?id=cosmos_cosmos-sdk">
-    <img alt="SonarCloud Analysis" src="https://sonarcloud.io/api/project_badges/measure?project=cosmos_cosmos-sdk&metric=alert_status">
-  </a>
-</div>
-<div align="center">
-  <a href="https://discord.gg/AzefAFd">
-    <img alt="Discord" src="https://img.shields.io/discord/669268347736686612.svg" />
-  </a>
-  <a href="https://sourcegraph.com/github.com/cosmos/cosmos-sdk?badge">
-    <img alt="Imported by" src="https://sourcegraph.com/github.com/cosmos/cosmos-sdk/-/badge.svg" />
-  </a>
-    <img alt="Sims" src="https://github.com/cosmos/cosmos-sdk/workflows/Sims/badge.svg" />
-    <img alt="Lint Satus" src="https://github.com/cosmos/cosmos-sdk/workflows/Lint/badge.svg" />
-</div>
+Security-maintained Cosmos SDK `v0.50.15` dependency fork used by **TDEN (Trusted Digital Ecosystem Network)** (`tden-chain` and `tden-gateway`).
 
-The Cosmos SDK is a framework for building blockchain applications. [CometBFT (BFT Consensus)](https://github.com/cometbft/cometbft) and the Cosmos SDK are written in the Go programming language. Cosmos SDK is used to build [Gaia](https://github.com/cosmos/gaia), the implementation of the Cosmos Hub.
+## Purpose
 
-**WARNING**: The Cosmos SDK has mostly stabilized, but we are still making some breaking changes.
+Both `tden-chain/go.mod` and `tden-gateway/go.mod` pin this repository via `replace`:
 
-**Note**: We advise to always use the latest maintained [Go](https://go.dev/dl) version for building Cosmos SDK applications.
+```go
+replace github.com/cosmos/cosmos-sdk => github.com/sunbird84/tden-cosmos-sdk v0.50.15-tden.1.0.20261110142155-5781cfb2f706
+```
 
-## Quick Start
+## Key Differences from Upstream `cosmos/cosmos-sdk v0.50.15`
 
-To learn how the Cosmos SDK works from a high-level perspective, see the Cosmos SDK [High-Level Intro](https://docs.cosmos.network/main/intro/overview.html).
+1. **OpenPGP dependency security migration (`276ae184e452`, tag `v0.50.15-tden.1`)**:
+   - Migrates legacy `golang.org/x/crypto/openpgp` usage to `github.com/ProtonMail/go-crypto/openpgp` so Go vulnerability scans (`govulncheck`) stay free of deprecated OpenPGP advisories.
+2. **Genesis initialization context fix (`5781cfb2f706`, tag `v0.50.15-tden.2`)**:
+   - Ensures `x/genutil` executes genesis transactions inside the initialization context (`baseapp/genesis.go`, `x/genutil/gentx.go`), matching TDEN clean-network genesis assembly and replay verification.
 
-If you want to get started quickly and learn how to build on top of Cosmos SDK, visit [Cosmos SDK Tutorials](https://tutorials.cosmos.network). You can also fork the tutorial's repository to get started building your own Cosmos SDK application.
+## Maintenance Policy
 
-For more information, see the [Cosmos SDK Documentation](https://docs.cosmos.network).
+- This repository is strictly a minimal security and correctness dependency fork of Cosmos SDK `v0.50.15`.
+- Keep pinned commit hashes (`276ae184e452`, `5781cfb2f706`) immutable so reproducible builds and `go.sum` verification across `tden-chain` and `tden-gateway` remain intact.
+- Upstream GitHub Actions workflows inherited from `cosmos/cosmos-sdk` are disabled on this fork.
 
-## Contributing
+## License
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for details on how to contribute and participate in our [dev calls](./CONTRIBUTING.md#teams-dev-calls).
-If you want to follow the updates or learn more about the latest design then join our [Discord](https://discord.com/invite/cosmosnetwork).
-
-## Tools and Frameworks
-
-The Cosmos ecosystem is vast.
-[Awesome Cosmos](https://github.com/cosmos/awesome-cosmos) is a community-curated list of notable frameworks, modules and tools.
-
-### Cosmos Hub Mainnet
-
-The Cosmos Hub application, `gaia`, has its own [cosmos/gaia repository](https://github.com/cosmos/gaia). Go there to join the Cosmos Hub mainnet and more.
-
-### Inter-Blockchain Communication (IBC)
-
-The IBC module for the Cosmos SDK has its own [cosmos/ibc-go repository](https://github.com/cosmos/ibc-go). Go there to build and integrate with the IBC module.
-
-## Disambiguation
-
-This Cosmos SDK project is not related to the [React-Cosmos](https://github.com/react-cosmos/react-cosmos) project (yet). Many thanks to Evan Coury and Ovidiu (@skidding) for this Github organization name. As per our agreement, this disambiguation notice will stay here.
+Apache-2.0 (inherited from upstream `cosmos/cosmos-sdk`). Modifications © 2026 sunbird84.
