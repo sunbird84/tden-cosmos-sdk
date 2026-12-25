@@ -9,15 +9,15 @@ import (
 	"pgregory.net/rapid"
 
 	"cosmossdk.io/core/appmodule"
-	"cosmossdk.io/log"
+	"cosmossdk.io/log/v2"
 	"cosmossdk.io/math"
-	storetypes "cosmossdk.io/store/types"
 
 	"github.com/cosmos/cosmos-sdk/codec"
 	addresscodec "github.com/cosmos/cosmos-sdk/codec/address"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	"github.com/cosmos/cosmos-sdk/crypto/keys/ed25519"
 	"github.com/cosmos/cosmos-sdk/runtime"
+	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	"github.com/cosmos/cosmos-sdk/testutil/integration"
 	"github.com/cosmos/cosmos-sdk/testutil/testdata"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -65,6 +65,8 @@ type deterministicFixture struct {
 }
 
 func initDeterministicFixture(t *testing.T) *deterministicFixture {
+	t.Helper()
+
 	keys := storetypes.NewKVStoreKeys(
 		authtypes.StoreKey, banktypes.StoreKey, stakingtypes.StoreKey,
 	)
@@ -78,10 +80,11 @@ func initDeterministicFixture(t *testing.T) *deterministicFixture {
 	authority := authtypes.NewModuleAddress("gov")
 
 	maccPerms := map[string][]string{
-		minttypes.ModuleName:           {authtypes.Minter},
-		stakingtypes.ModuleName:        {authtypes.Minter},
-		stakingtypes.BondedPoolName:    {authtypes.Burner, authtypes.Staking},
-		stakingtypes.NotBondedPoolName: {authtypes.Burner, authtypes.Staking},
+		minttypes.ModuleName:                {authtypes.Minter},
+		stakingtypes.ModuleName:             {authtypes.Minter},
+		stakingtypes.BondedPoolName:         {authtypes.Burner, authtypes.Staking},
+		stakingtypes.NotBondedPoolName:      {authtypes.Burner, authtypes.Staking},
+		stakingtypes.KeyRotationFeePoolName: {authtypes.Burner},
 	}
 
 	accountKeeper := authkeeper.NewAccountKeeper(
@@ -108,9 +111,9 @@ func initDeterministicFixture(t *testing.T) *deterministicFixture {
 
 	stakingKeeper := stakingkeeper.NewKeeper(cdc, runtime.NewKVStoreService(keys[stakingtypes.StoreKey]), accountKeeper, bankKeeper, authority.String(), addresscodec.NewBech32Codec(sdk.Bech32PrefixValAddr), addresscodec.NewBech32Codec(sdk.Bech32PrefixConsAddr))
 
-	authModule := auth.NewAppModule(cdc, accountKeeper, authsims.RandomGenesisAccounts, nil)
-	bankModule := bank.NewAppModule(cdc, bankKeeper, accountKeeper, nil)
-	stakingModule := staking.NewAppModule(cdc, stakingKeeper, accountKeeper, bankKeeper, nil)
+	authModule := auth.NewAppModule(cdc, accountKeeper, authsims.RandomGenesisAccounts)
+	bankModule := bank.NewAppModule(cdc, bankKeeper, accountKeeper)
+	stakingModule := staking.NewAppModule(cdc, stakingKeeper, accountKeeper, bankKeeper)
 
 	integrationApp := integration.NewIntegrationApp(newCtx, logger, keys, cdc, map[string]appmodule.AppModule{
 		authtypes.ModuleName:    authModule,
@@ -184,7 +187,9 @@ func bondTypeGenerator() *rapid.Generator[stakingtypes.BondStatus] {
 }
 
 // createValidator creates a validator with random values.
-func createValidator(rt *rapid.T, f *deterministicFixture, t *testing.T) stakingtypes.Validator {
+func createValidator(t *testing.T, rt *rapid.T) stakingtypes.Validator {
+	t.Helper()
+
 	pubkey := pubKeyGenerator().Draw(rt, "pubkey")
 	pubkeyAny, err := codectypes.NewAnyWithValue(&pubkey)
 	assert.NilError(t, err)
@@ -214,21 +219,27 @@ func createValidator(rt *rapid.T, f *deterministicFixture, t *testing.T) staking
 }
 
 // createAndSetValidatorWithStatus creates a validator with random values but with given status and sets to the state
-func createAndSetValidatorWithStatus(rt *rapid.T, f *deterministicFixture, t *testing.T, status stakingtypes.BondStatus) stakingtypes.Validator {
-	val := createValidator(rt, f, t)
+func createAndSetValidatorWithStatus(t *testing.T, rt *rapid.T, f *deterministicFixture, status stakingtypes.BondStatus) stakingtypes.Validator {
+	t.Helper()
+
+	val := createValidator(t, rt)
 	val.Status = status
-	setValidator(f, t, val)
+	setValidator(t, f, val)
 	return val
 }
 
 // createAndSetValidator creates a validator with random values and sets to the state
-func createAndSetValidator(rt *rapid.T, f *deterministicFixture, t *testing.T) stakingtypes.Validator {
-	val := createValidator(rt, f, t)
-	setValidator(f, t, val)
+func createAndSetValidator(t *testing.T, rt *rapid.T, f *deterministicFixture) stakingtypes.Validator {
+	t.Helper()
+
+	val := createValidator(t, rt)
+	setValidator(t, f, val)
 	return val
 }
 
-func setValidator(f *deterministicFixture, t *testing.T, validator stakingtypes.Validator) {
+func setValidator(t *testing.T, f *deterministicFixture, validator stakingtypes.Validator) {
+	t.Helper()
+
 	assert.NilError(t, f.stakingKeeper.SetValidator(f.ctx, validator))
 	assert.NilError(t, f.stakingKeeper.SetValidatorByPowerIndex(f.ctx, validator))
 	assert.NilError(t, f.stakingKeeper.SetValidatorByConsAddr(f.ctx, validator))
@@ -246,14 +257,16 @@ func setValidator(f *deterministicFixture, t *testing.T, validator stakingtypes.
 }
 
 // getStaticValidator creates a validator with hard-coded values and sets to the state.
-func getStaticValidator(f *deterministicFixture, t *testing.T) stakingtypes.Validator {
-	pubkey := ed25519.PubKey{Key: []byte{24, 179, 242, 2, 151, 3, 34, 6, 1, 11, 0, 194, 202, 201, 77, 1, 167, 40, 249, 115, 32, 97, 18, 1, 1, 127, 255, 103, 13, 1, 34, 1}}
-	pubkeyAny, err := codectypes.NewAnyWithValue(&pubkey)
+func getStaticValidator(t *testing.T, f *deterministicFixture) stakingtypes.Validator {
+	t.Helper()
+
+	pubKey := ed25519.PubKey{Key: []byte{24, 179, 242, 2, 151, 3, 34, 6, 1, 11, 0, 194, 202, 201, 77, 1, 167, 40, 249, 115, 32, 97, 18, 1, 1, 127, 255, 103, 13, 1, 34, 1}}
+	pubKeyAny, err := codectypes.NewAnyWithValue(&pubKey)
 	assert.NilError(t, err)
 
 	validator := stakingtypes.Validator{
 		OperatorAddress: validator1,
-		ConsensusPubkey: pubkeyAny,
+		ConsensusPubkey: pubKeyAny,
 		Jailed:          false,
 		Status:          stakingtypes.Bonded,
 		Tokens:          math.NewInt(100),
@@ -275,19 +288,21 @@ func getStaticValidator(f *deterministicFixture, t *testing.T) stakingtypes.Vali
 		MinSelfDelegation: math.NewInt(10),
 	}
 
-	setValidator(f, t, validator)
+	setValidator(t, f, validator)
 	return validator
 }
 
 // getStaticValidator2 creates a validator with hard-coded values and sets to the state.
-func getStaticValidator2(f *deterministicFixture, t *testing.T) stakingtypes.Validator {
-	pubkey := ed25519.PubKey{Key: []byte{40, 249, 115, 32, 97, 18, 1, 1, 127, 255, 103, 13, 1, 34, 1, 24, 179, 242, 2, 151, 3, 34, 6, 1, 11, 0, 194, 202, 201, 77, 1, 167}}
-	pubkeyAny, err := codectypes.NewAnyWithValue(&pubkey)
+func getStaticValidator2(t *testing.T, f *deterministicFixture) stakingtypes.Validator {
+	t.Helper()
+
+	pubKey := ed25519.PubKey{Key: []byte{40, 249, 115, 32, 97, 18, 1, 1, 127, 255, 103, 13, 1, 34, 1, 24, 179, 242, 2, 151, 3, 34, 6, 1, 11, 0, 194, 202, 201, 77, 1, 167}}
+	pubKeyAny, err := codectypes.NewAnyWithValue(&pubKey)
 	assert.NilError(t, err)
 
 	validator := stakingtypes.Validator{
 		OperatorAddress: validator2,
-		ConsensusPubkey: pubkeyAny,
+		ConsensusPubkey: pubKeyAny,
 		Jailed:          true,
 		Status:          stakingtypes.Bonded,
 		Tokens:          math.NewInt(10012),
@@ -308,19 +323,23 @@ func getStaticValidator2(f *deterministicFixture, t *testing.T) stakingtypes.Val
 		),
 		MinSelfDelegation: math.NewInt(1),
 	}
-	setValidator(f, t, validator)
+	setValidator(t, f, validator)
 
 	return validator
 }
 
 // createDelegationAndDelegate funds the delegator account with a random delegation in range 100-1000 and delegates.
-func createDelegationAndDelegate(rt *rapid.T, f *deterministicFixture, t *testing.T, delegator sdk.AccAddress, validator stakingtypes.Validator) (newShares math.LegacyDec, err error) {
+func createDelegationAndDelegate(t *testing.T, rt *rapid.T, f *deterministicFixture, delegator sdk.AccAddress, validator stakingtypes.Validator) (newShares math.LegacyDec, err error) {
+	t.Helper()
+
 	amt := f.stakingKeeper.TokensFromConsensusPower(f.ctx, rapid.Int64Range(100, 1000).Draw(rt, "amount"))
-	return fundAccountAndDelegate(f, t, delegator, validator, amt)
+	return fundAccountAndDelegate(t, f, delegator, validator, amt)
 }
 
 // fundAccountAndDelegate funds the delegator account with the specified delegation and delegates.
-func fundAccountAndDelegate(f *deterministicFixture, t *testing.T, delegator sdk.AccAddress, validator stakingtypes.Validator, amt math.Int) (newShares math.LegacyDec, err error) {
+func fundAccountAndDelegate(t *testing.T, f *deterministicFixture, delegator sdk.AccAddress, validator stakingtypes.Validator, amt math.Int) (newShares math.LegacyDec, err error) {
+	t.Helper()
+
 	coins := sdk.NewCoins(sdk.NewCoin(sdk.DefaultBondDenom, amt))
 
 	assert.NilError(t, f.bankKeeper.MintCoins(f.ctx, minttypes.ModuleName, coins))
@@ -335,7 +354,7 @@ func TestGRPCValidator(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		val := createAndSetValidator(rt, f, t)
+		val := createAndSetValidator(t, rt, f)
 		req := &stakingtypes.QueryValidatorRequest{
 			ValidatorAddr: val.OperatorAddress,
 		}
@@ -344,7 +363,7 @@ func TestGRPCValidator(t *testing.T) {
 	})
 
 	f = initDeterministicFixture(t) // reset
-	val := getStaticValidator(f, t)
+	val := getStaticValidator(t, f)
 	req := &stakingtypes.QueryValidatorRequest{
 		ValidatorAddr: val.OperatorAddress,
 	}
@@ -360,7 +379,7 @@ func TestGRPCValidators(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		valsCount := rapid.IntRange(1, 3).Draw(rt, "num-validators")
 		for i := 0; i < valsCount; i++ {
-			createAndSetValidator(rt, f, t)
+			createAndSetValidator(t, rt, f)
 		}
 
 		req := &stakingtypes.QueryValidatorsRequest{
@@ -372,8 +391,8 @@ func TestGRPCValidators(t *testing.T) {
 	})
 
 	f = initDeterministicFixture(t) // reset
-	getStaticValidator(f, t)
-	getStaticValidator2(f, t)
+	getStaticValidator(t, f)
+	getStaticValidator2(t, f)
 
 	testdata.DeterministicIterations(f.ctx, t, &stakingtypes.QueryValidatorsRequest{}, f.queryClient.Validators, 2862, false)
 }
@@ -383,12 +402,12 @@ func TestGRPCValidatorDelegations(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
+		validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
 		numDels := rapid.IntRange(1, 5).Draw(rt, "num-dels")
 
 		for i := 0; i < numDels; i++ {
 			delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
-			_, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+			_, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 			assert.NilError(t, err)
 		}
 
@@ -402,19 +421,19 @@ func TestGRPCValidatorDelegations(t *testing.T) {
 
 	f = initDeterministicFixture(t) // reset
 
-	validator := getStaticValidator(f, t)
+	validator := getStaticValidator(t, f)
 
-	_, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	_, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 	assert.NilError(t, err)
 
-	_, err = fundAccountAndDelegate(f, t, delegatorAddr2, validator, f.amt2)
+	_, err = fundAccountAndDelegate(t, f, delegatorAddr2, validator, f.amt2)
 	assert.NilError(t, err)
 
 	req := &stakingtypes.QueryValidatorDelegationsRequest{
 		ValidatorAddr: validator.OperatorAddress,
 	}
 
-	testdata.DeterministicIterations(f.ctx, t, req, f.queryClient.ValidatorDelegations, 14475, false)
+	testdata.DeterministicIterations(f.ctx, t, req, f.queryClient.ValidatorDelegations, 14637, false)
 }
 
 func TestGRPCValidatorUnbondingDelegations(t *testing.T) {
@@ -422,12 +441,12 @@ func TestGRPCValidatorUnbondingDelegations(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
+		validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
 		numDels := rapid.IntRange(1, 3).Draw(rt, "num-dels")
 
 		for i := 0; i < numDels; i++ {
 			delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
-			shares, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+			shares, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 			assert.NilError(t, err)
 			valbz, err := f.stakingKeeper.ValidatorAddressCodec().StringToBytes(validator.GetOperator())
 			assert.NilError(t, err)
@@ -445,14 +464,14 @@ func TestGRPCValidatorUnbondingDelegations(t *testing.T) {
 
 	f = initDeterministicFixture(t) // reset
 
-	validator := getStaticValidator(f, t)
-	shares1, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	validator := getStaticValidator(t, f)
+	shares1, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 	assert.NilError(t, err)
 
 	_, _, err = f.stakingKeeper.Undelegate(f.ctx, delegatorAddr1, validatorAddr1, shares1)
 	assert.NilError(t, err)
 
-	shares2, err := fundAccountAndDelegate(f, t, delegatorAddr2, validator, f.amt2)
+	shares2, err := fundAccountAndDelegate(t, f, delegatorAddr2, validator, f.amt2)
 	assert.NilError(t, err)
 
 	_, _, err = f.stakingKeeper.Undelegate(f.ctx, delegatorAddr2, validatorAddr1, shares2)
@@ -470,9 +489,9 @@ func TestGRPCDelegation(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
+		validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
 		delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
-		_, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+		_, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 		assert.NilError(t, err)
 
 		req := &stakingtypes.QueryDelegationRequest{
@@ -485,8 +504,8 @@ func TestGRPCDelegation(t *testing.T) {
 
 	f = initDeterministicFixture(t) // reset
 
-	validator := getStaticValidator(f, t)
-	_, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	validator := getStaticValidator(t, f)
+	_, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 	assert.NilError(t, err)
 
 	req := &stakingtypes.QueryDelegationRequest{
@@ -494,7 +513,7 @@ func TestGRPCDelegation(t *testing.T) {
 		DelegatorAddr: delegator1,
 	}
 
-	testdata.DeterministicIterations(f.ctx, t, req, f.queryClient.Delegation, 4635, false)
+	testdata.DeterministicIterations(f.ctx, t, req, f.queryClient.Delegation, 4689, false)
 }
 
 func TestGRPCUnbondingDelegation(t *testing.T) {
@@ -502,9 +521,9 @@ func TestGRPCUnbondingDelegation(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
+		validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
 		delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
-		shares, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+		shares, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 		assert.NilError(t, err)
 
 		valbz, err := f.stakingKeeper.ValidatorAddressCodec().StringToBytes(validator.GetOperator())
@@ -521,9 +540,9 @@ func TestGRPCUnbondingDelegation(t *testing.T) {
 	})
 
 	f = initDeterministicFixture(t) // reset
-	validator := getStaticValidator(f, t)
+	validator := getStaticValidator(t, f)
 
-	shares1, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	shares1, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 	assert.NilError(t, err)
 
 	_, _, err = f.stakingKeeper.Undelegate(f.ctx, delegatorAddr1, validatorAddr1, shares1)
@@ -546,8 +565,8 @@ func TestGRPCDelegatorDelegations(t *testing.T) {
 		delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
 
 		for i := 0; i < numVals; i++ {
-			validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
-			_, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+			validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
+			_, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 			assert.NilError(t, err)
 		}
 
@@ -561,15 +580,15 @@ func TestGRPCDelegatorDelegations(t *testing.T) {
 
 	f = initDeterministicFixture(t) // reset
 
-	validator := getStaticValidator(f, t)
-	_, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	validator := getStaticValidator(t, f)
+	_, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 	assert.NilError(t, err)
 
 	req := &stakingtypes.QueryDelegatorDelegationsRequest{
 		DelegatorAddr: delegator1,
 	}
 
-	testdata.DeterministicIterations(f.ctx, t, req, f.queryClient.DelegatorDelegations, 4238, false)
+	testdata.DeterministicIterations(f.ctx, t, req, f.queryClient.DelegatorDelegations, 4292, false)
 }
 
 func TestGRPCDelegatorValidator(t *testing.T) {
@@ -577,10 +596,10 @@ func TestGRPCDelegatorValidator(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
+		validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
 
 		delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
-		_, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+		_, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 		assert.NilError(t, err)
 
 		req := &stakingtypes.QueryDelegatorValidatorRequest{
@@ -593,8 +612,8 @@ func TestGRPCDelegatorValidator(t *testing.T) {
 
 	f = initDeterministicFixture(t) // reset
 
-	validator := getStaticValidator(f, t)
-	_, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	validator := getStaticValidator(t, f)
+	_, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 
 	assert.NilError(t, err)
 
@@ -615,8 +634,8 @@ func TestGRPCDelegatorUnbondingDelegations(t *testing.T) {
 		delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
 
 		for i := 0; i < numVals; i++ {
-			validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
-			shares, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+			validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
+			shares, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 			assert.NilError(t, err)
 			valbz, err := f.stakingKeeper.ValidatorAddressCodec().StringToBytes(validator.GetOperator())
 			assert.NilError(t, err)
@@ -634,8 +653,8 @@ func TestGRPCDelegatorUnbondingDelegations(t *testing.T) {
 
 	f = initDeterministicFixture(t) // reset
 
-	validator := getStaticValidator(f, t)
-	shares1, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	validator := getStaticValidator(t, f)
+	shares1, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 	assert.NilError(t, err)
 
 	_, _, err = f.stakingKeeper.Undelegate(f.ctx, delegatorAddr1, validatorAddr1, shares1)
@@ -656,7 +675,7 @@ func TestGRPCHistoricalInfo(t *testing.T) {
 		numVals := rapid.IntRange(1, 5).Draw(rt, "num-vals")
 		vals := stakingtypes.Validators{}
 		for i := 0; i < numVals; i++ {
-			validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
+			validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
 			vals.Validators = append(vals.Validators, validator)
 		}
 
@@ -682,7 +701,7 @@ func TestGRPCHistoricalInfo(t *testing.T) {
 
 	f = initDeterministicFixture(t) // reset
 
-	validator := getStaticValidator(f, t)
+	validator := getStaticValidator(t, f)
 
 	historicalInfo := stakingtypes.HistoricalInfo{
 		Header: cmtproto.Header{},
@@ -713,8 +732,8 @@ func TestGRPCDelegatorValidators(t *testing.T) {
 		delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
 
 		for i := 0; i < numVals; i++ {
-			validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
-			_, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+			validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
+			_, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 			assert.NilError(t, err)
 		}
 
@@ -728,9 +747,9 @@ func TestGRPCDelegatorValidators(t *testing.T) {
 
 	f = initDeterministicFixture(t) // reset
 
-	validator := getStaticValidator(f, t)
+	validator := getStaticValidator(t, f)
 
-	_, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	_, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 	assert.NilError(t, err)
 
 	req := &stakingtypes.QueryDelegatorValidatorsRequest{DelegatorAddr: delegator1}
@@ -742,14 +761,14 @@ func TestGRPCPool(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		createAndSetValidator(rt, f, t)
+		createAndSetValidator(t, rt, f)
 
 		testdata.DeterministicIterations(f.ctx, t, &stakingtypes.QueryPoolRequest{}, f.queryClient.Pool, 0, true)
 	})
 
 	f = initDeterministicFixture(t) // reset
-	getStaticValidator(f, t)
-	testdata.DeterministicIterations(f.ctx, t, &stakingtypes.QueryPoolRequest{}, f.queryClient.Pool, 6242, false)
+	getStaticValidator(t, f)
+	testdata.DeterministicIterations(f.ctx, t, &stakingtypes.QueryPoolRequest{}, f.queryClient.Pool, 6356, false)
 }
 
 func TestGRPCRedelegations(t *testing.T) {
@@ -757,18 +776,18 @@ func TestGRPCRedelegations(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		validator := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
+		validator := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
 		srcValAddr, err := sdk.ValAddressFromBech32(validator.OperatorAddress)
 		assert.NilError(t, err)
 
-		validator2 := createAndSetValidatorWithStatus(rt, f, t, stakingtypes.Bonded)
+		validator2 := createAndSetValidatorWithStatus(t, rt, f, stakingtypes.Bonded)
 		dstValAddr, err := sdk.ValAddressFromBech32(validator2.OperatorAddress)
 		assert.NilError(t, err)
 
 		numDels := rapid.IntRange(1, 5).Draw(rt, "num-dels")
 
 		delegator := testdata.AddressGenerator(rt).Draw(rt, "delegator")
-		shares, err := createDelegationAndDelegate(rt, f, t, delegator, validator)
+		shares, err := createDelegationAndDelegate(t, rt, f, delegator, validator)
 		assert.NilError(t, err)
 
 		_, err = f.stakingKeeper.BeginRedelegation(f.ctx, delegator, srcValAddr, dstValAddr, shares)
@@ -799,10 +818,10 @@ func TestGRPCRedelegations(t *testing.T) {
 	})
 
 	f = initDeterministicFixture(t) // reset
-	validator := getStaticValidator(f, t)
-	_ = getStaticValidator2(f, t)
+	validator := getStaticValidator(t, f)
+	_ = getStaticValidator2(t, f)
 
-	shares, err := fundAccountAndDelegate(f, t, delegatorAddr1, validator, f.amt1)
+	shares, err := fundAccountAndDelegate(t, f, delegatorAddr1, validator, f.amt1)
 	assert.NilError(t, err)
 
 	_, err = f.stakingKeeper.BeginRedelegation(f.ctx, delegatorAddr1, validatorAddr1, validatorAddr2, shares)
@@ -822,13 +841,15 @@ func TestGRPCParams(t *testing.T) {
 	f := initDeterministicFixture(t)
 
 	rapid.Check(t, func(rt *rapid.T) {
+		bondDenom := rapid.StringMatching(sdk.DefaultCoinDenomRegex()).Draw(rt, "bond-denom")
 		params := stakingtypes.Params{
-			BondDenom:         rapid.StringMatching(sdk.DefaultCoinDenomRegex()).Draw(rt, "bond-denom"),
+			BondDenom:         bondDenom,
 			UnbondingTime:     durationGenerator().Draw(rt, "duration"),
 			MaxValidators:     rapid.Uint32Min(1).Draw(rt, "max-validators"),
 			MaxEntries:        rapid.Uint32Min(1).Draw(rt, "max-entries"),
 			HistoricalEntries: rapid.Uint32Min(1).Draw(rt, "historical-entries"),
 			MinCommissionRate: math.LegacyNewDecWithPrec(rapid.Int64Range(0, 100).Draw(rt, "commission"), 2),
+			KeyRotationFee:    sdk.NewCoin(bondDenom, math.NewInt(rapid.Int64Range(1, 1000000).Draw(rt, "key-rotation-fee"))),
 		}
 
 		err := f.stakingKeeper.SetParams(f.ctx, params)
@@ -844,10 +865,11 @@ func TestGRPCParams(t *testing.T) {
 		MaxEntries:        5,
 		HistoricalEntries: 5,
 		MinCommissionRate: math.LegacyNewDecWithPrec(5, 2),
+		KeyRotationFee:    sdk.NewInt64Coin("denom", 1000000),
 	}
 
 	err := f.stakingKeeper.SetParams(f.ctx, params)
 	assert.NilError(t, err)
 
-	testdata.DeterministicIterations(f.ctx, t, &stakingtypes.QueryParamsRequest{}, f.queryClient.Params, 1114, false)
+	testdata.DeterministicIterations(f.ctx, t, &stakingtypes.QueryParamsRequest{}, f.queryClient.Params, 1168, false)
 }

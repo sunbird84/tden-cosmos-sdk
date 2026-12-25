@@ -68,6 +68,16 @@ func (coin Coin) IsZero() bool {
 	return coin.Amount.IsZero()
 }
 
+// IsGT returns true if they are the same type and the receiver is
+// a greater value
+func (coin Coin) IsGT(other Coin) bool {
+	if coin.Denom != other.Denom {
+		panic(fmt.Sprintf("invalid coin denominations; %s, %s", coin.Denom, other.Denom))
+	}
+
+	return coin.Amount.GT(other.Amount)
+}
+
 // IsGTE returns true if they are the same type and the receiver is
 // an equal or greater value
 func (coin Coin) IsGTE(other Coin) bool {
@@ -99,6 +109,7 @@ func (coin Coin) IsLTE(other Coin) bool {
 }
 
 // IsEqual returns true if the two sets of Coins have the same value
+//
 // Deprecated: Use Coin.Equal instead.
 func (coin Coin) IsEqual(other Coin) bool {
 	return coin.Equal(other)
@@ -130,7 +141,7 @@ func (coin Coin) Sub(coinB Coin) Coin {
 }
 
 // SafeSub safely subtracts the amounts of two coins. It returns an error if the coins differ
-// in denom or subtraction results in negative coin denom.
+// in denom or subtraction results in negative coin amount.
 func (coin Coin) SafeSub(coinB Coin) (Coin, error) {
 	if coin.Denom != coinB.Denom {
 		return Coin{}, fmt.Errorf("invalid coin denoms: %s, %s", coin.Denom, coinB.Denom)
@@ -420,7 +431,6 @@ func (coins Coins) SafeMulInt(x math.Int) (Coins, bool) {
 
 	res := make(Coins, len(coins))
 	for i, coin := range coins {
-		coin := coin
 		res[i] = NewCoin(coin.Denom, coin.Amount.Mul(x))
 	}
 
@@ -454,7 +464,6 @@ func (coins Coins) SafeQuoInt(x math.Int) (Coins, bool) {
 
 	var res Coins
 	for _, coin := range coins {
-		coin := coin
 		res = append(res, NewCoin(coin.Denom, coin.Amount.Quo(x)))
 	}
 
@@ -668,7 +677,7 @@ func (coins Coins) Equal(coinsB Coins) bool {
 	coins = coins.Sort()
 	coinsB = coinsB.Sort()
 
-	for i := 0; i < len(coins); i++ {
+	for i := range coins {
 		if !coins[i].Equal(coinsB[i]) {
 			return false
 		}
@@ -682,19 +691,20 @@ func (coins Coins) Empty() bool {
 	return len(coins) == 0
 }
 
-// AmountOf returns the amount of a denom from coins
+// AmountOf returns the amount of a denom from coins. The denom is not validated.
 func (coins Coins) AmountOf(denom string) math.Int {
-	mustValidateDenom(denom)
-	return coins.AmountOfNoDenomValidation(denom)
-}
-
-// AmountOfNoDenomValidation returns the amount of a denom from coins
-// without validating the denomination.
-func (coins Coins) AmountOfNoDenomValidation(denom string) math.Int {
 	if ok, c := coins.Find(denom); ok {
 		return c.Amount
 	}
 	return math.ZeroInt()
+}
+
+// AmountOfNoDenomValidation returns the amount of a denom from coins
+// without validating the denomination.
+//
+// Deprecated: use AmountOf
+func (coins Coins) AmountOfNoDenomValidation(denom string) math.Int {
+	return coins.AmountOf(denom)
 }
 
 // Find returns true and coin if the denom exists in coins. Otherwise it returns false
@@ -869,12 +879,6 @@ func ValidateDenom(denom string) error {
 		return fmt.Errorf("invalid denom: %s", denom)
 	}
 	return nil
-}
-
-func mustValidateDenom(denom string) {
-	if err := ValidateDenom(denom); err != nil {
-		panic(err)
-	}
 }
 
 // ParseCoinNormalized parses and normalize a cli input for one coin type, returning errors if invalid or on an empty string

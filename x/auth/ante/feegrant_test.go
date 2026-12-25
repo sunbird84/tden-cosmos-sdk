@@ -8,14 +8,13 @@ import (
 	"time"
 
 	"github.com/cometbft/cometbft/crypto"
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
-
-	storetypes "cosmossdk.io/store/types"
+	"go.uber.org/mock/gomock"
 
 	"github.com/cosmos/cosmos-sdk/client"
 	"github.com/cosmos/cosmos-sdk/codec"
 	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
+	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	"github.com/cosmos/cosmos-sdk/testutil/testdata"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"

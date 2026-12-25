@@ -86,8 +86,9 @@ func ValidateAccountInGenesis(
 	return nil
 }
 
-// ContextualGenesisTxHandler preserves the InitGenesis store branch when the
-// transaction executor otherwise owns a separate execution context.
+// © 2026 sunbird84
+// ContextualGenesisTxHandler 允许创世交易处理器在调用方提供的上下文分支中执行交易。
+// ContextualGenesisTxHandler allows a genesis tx handler to execute transactions inside the caller's context branch.
 type ContextualGenesisTxHandler interface {
 	ExecuteGenesisTxWithContext(sdk.Context, []byte) error
 }
@@ -103,12 +104,12 @@ func DeliverGenTxs(
 	for _, genTx := range genTxs {
 		tx, err := txEncodingConfig.TxJSONDecoder()(genTx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode GenTx '%s': %s", genTx, err)
+			return nil, fmt.Errorf("failed to decode GenTx '%s': %w", genTx, err)
 		}
 
 		bz, err := txEncodingConfig.TxEncoder()(tx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to encode GenTx '%s': %s", genTx, err)
+			return nil, fmt.Errorf("failed to encode GenTx '%s': %w", genTx, err)
 		}
 
 		if contextual, ok := deliverTx.(ContextualGenesisTxHandler); ok {
@@ -117,7 +118,7 @@ func DeliverGenTxs(
 			err = deliverTx.ExecuteGenesisTx(bz)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("failed to execute DeliverTx for '%s': %s", genTx, err)
+			return nil, fmt.Errorf("failed to execute DeliverTx for '%s': %w", genTx, err)
 		}
 	}
 

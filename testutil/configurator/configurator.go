@@ -6,17 +6,13 @@ import (
 	authmodulev1 "cosmossdk.io/api/cosmos/auth/module/v1"
 	authzmodulev1 "cosmossdk.io/api/cosmos/authz/module/v1"
 	bankmodulev1 "cosmossdk.io/api/cosmos/bank/module/v1"
-	circuitmodulev1 "cosmossdk.io/api/cosmos/circuit/module/v1"
 	consensusmodulev1 "cosmossdk.io/api/cosmos/consensus/module/v1"
 	distrmodulev1 "cosmossdk.io/api/cosmos/distribution/module/v1"
 	evidencemodulev1 "cosmossdk.io/api/cosmos/evidence/module/v1"
 	feegrantmodulev1 "cosmossdk.io/api/cosmos/feegrant/module/v1"
 	genutilmodulev1 "cosmossdk.io/api/cosmos/genutil/module/v1"
 	govmodulev1 "cosmossdk.io/api/cosmos/gov/module/v1"
-	groupmodulev1 "cosmossdk.io/api/cosmos/group/module/v1"
 	mintmodulev1 "cosmossdk.io/api/cosmos/mint/module/v1"
-	nftmodulev1 "cosmossdk.io/api/cosmos/nft/module/v1"
-	paramsmodulev1 "cosmossdk.io/api/cosmos/params/module/v1"
 	slashingmodulev1 "cosmossdk.io/api/cosmos/slashing/module/v1"
 	stakingmodulev1 "cosmossdk.io/api/cosmos/staking/module/v1"
 	txconfigv1 "cosmossdk.io/api/cosmos/tx/config/v1"
@@ -36,9 +32,10 @@ type Config struct {
 }
 
 func defaultConfig() *Config {
-	return &Config{
+	cfg := &Config{
 		ModuleConfigs: make(map[string]*appv1alpha1.ModuleConfig),
 		PreBlockersOrder: []string{
+			"auth",
 			"upgrade",
 		},
 		BeginBlockersOrder: []string{
@@ -50,19 +47,15 @@ func defaultConfig() *Config {
 			"auth",
 			"bank",
 			"gov",
-			"crisis",
 			"genutil",
 			"authz",
 			"feegrant",
-			"nft",
-			"group",
-			"params",
 			"consensus",
 			"vesting",
-			"circuit",
+			"nft",
+			"group",
 		},
 		EndBlockersOrder: []string{
-			"crisis",
 			"gov",
 			"staking",
 			"auth",
@@ -74,13 +67,11 @@ func defaultConfig() *Config {
 			"evidence",
 			"authz",
 			"feegrant",
-			"nft",
-			"group",
-			"params",
 			"consensus",
 			"upgrade",
 			"vesting",
-			"circuit",
+			"nft",
+			"group",
 		},
 		InitGenesisOrder: []string{
 			"auth",
@@ -90,21 +81,20 @@ func defaultConfig() *Config {
 			"slashing",
 			"gov",
 			"mint",
-			"crisis",
 			"genutil",
 			"evidence",
 			"authz",
 			"feegrant",
-			"nft",
-			"group",
-			"params",
 			"consensus",
 			"upgrade",
 			"vesting",
-			"circuit",
+			"nft",
+			"group",
 		},
 		setInitGenesis: true,
 	}
+
+	return cfg
 }
 
 type ModuleOption func(config *Config)
@@ -154,19 +144,11 @@ func AuthModule() ModuleOption {
 					{Account: "mint", Permissions: []string{"minter"}},
 					{Account: "bonded_tokens_pool", Permissions: []string{"burner", "staking"}},
 					{Account: "not_bonded_tokens_pool", Permissions: []string{"burner", "staking"}},
+					{Account: "key_rotation_fee_pool", Permissions: []string{"burner"}},
 					{Account: "gov", Permissions: []string{"burner"}},
 					{Account: "nft"},
 				},
 			}),
-		}
-	}
-}
-
-func ParamsModule() ModuleOption {
-	return func(config *Config) {
-		config.ModuleConfigs["params"] = &appv1alpha1.ModuleConfig{
-			Name:   "params",
-			Config: appconfig.WrapAny(&paramsmodulev1.Module{}),
 		}
 	}
 }
@@ -281,33 +263,6 @@ func AuthzModule() ModuleOption {
 		config.ModuleConfigs["authz"] = &appv1alpha1.ModuleConfig{
 			Name:   "authz",
 			Config: appconfig.WrapAny(&authzmodulev1.Module{}),
-		}
-	}
-}
-
-func GroupModule() ModuleOption {
-	return func(config *Config) {
-		config.ModuleConfigs["group"] = &appv1alpha1.ModuleConfig{
-			Name:   "group",
-			Config: appconfig.WrapAny(&groupmodulev1.Module{}),
-		}
-	}
-}
-
-func NFTModule() ModuleOption {
-	return func(config *Config) {
-		config.ModuleConfigs["nft"] = &appv1alpha1.ModuleConfig{
-			Name:   "nft",
-			Config: appconfig.WrapAny(&nftmodulev1.Module{}),
-		}
-	}
-}
-
-func CircuitModule() ModuleOption {
-	return func(config *Config) {
-		config.ModuleConfigs["circuit"] = &appv1alpha1.ModuleConfig{
-			Name:   "circuit",
-			Config: appconfig.WrapAny(&circuitmodulev1.Module{}),
 		}
 	}
 }

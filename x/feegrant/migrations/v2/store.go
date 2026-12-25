@@ -3,16 +3,24 @@ package v2
 import (
 	"context"
 
+	"cosmossdk.io/collections"
 	"cosmossdk.io/core/store"
-	"cosmossdk.io/store/prefix"
-	"cosmossdk.io/x/feegrant"
 
 	"github.com/cosmos/cosmos-sdk/codec"
 	"github.com/cosmos/cosmos-sdk/runtime"
+	"github.com/cosmos/cosmos-sdk/store/v2/prefix"
 	"github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/x/feegrant"
 )
 
 func addAllowancesByExpTimeQueue(ctx context.Context, store store.KVStore, cdc codec.BinaryCodec) error {
+	// The keeper reads the queue with collections.BoolValue, which cannot
+	// decode an empty value, so every queue entry stores an encoded true.
+	queueValue, err := collections.BoolValue.Encode(true)
+	if err != nil {
+		return err
+	}
+
 	prefixStore := prefix.NewStore(runtime.KVStoreAdapter(store), FeeAllowanceKeyPrefix)
 	iterator := prefixStore.Iterator(nil, nil)
 	defer iterator.Close()
@@ -41,7 +49,10 @@ func addAllowancesByExpTimeQueue(ctx context.Context, store store.KVStore, cdc c
 				prefixStore.Delete(key)
 			} else {
 				grantByExpTimeQueueKey := FeeAllowancePrefixQueue(exp, key)
-				store.Set(grantByExpTimeQueueKey, []byte{})
+				err = store.Set(grantByExpTimeQueueKey, queueValue)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -50,6 +61,6 @@ func addAllowancesByExpTimeQueue(ctx context.Context, store store.KVStore, cdc c
 }
 
 func MigrateStore(ctx context.Context, storeService store.KVStoreService, cdc codec.BinaryCodec) error {
-	store := storeService.OpenKVStore(ctx)
-	return addAllowancesByExpTimeQueue(ctx, store, cdc)
+	kvStore := storeService.OpenKVStore(ctx)
+	return addAllowancesByExpTimeQueue(ctx, kvStore, cdc)
 }

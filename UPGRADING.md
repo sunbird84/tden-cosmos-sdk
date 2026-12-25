@@ -1,522 +1,306 @@
-# Upgrading Cosmos SDK
+# Upgrade Reference
 
-This guide provides instructions for upgrading to specific versions of Cosmos SDK.
-Note, always read the **SimApp** section for more information on application wiring updates.
+This document provides a reference for upgrading from `v0.54.x` to `v0.55.x` of Cosmos SDK. If you are upgrading directly from `v0.53.x`, see [Upgrading from v0.53.x](#upgrading-from-v053x) after reading the breaking changes below.
 
-## [v0.50.x](https://github.com/cosmos/cosmos-sdk/releases/tag/v0.50.0)
+For a full list of changes, see the [Changelog](https://github.com/cosmos/cosmos-sdk/blob/release/v0.55.x/CHANGELOG.md).
 
-### Migration to CometBFT (Part 2)
+The headline changes in this release are the removal of three legacy surfaces (`x/params`, `x/protocolpool`, and `SIGN_MODE_TEXTUAL`), a reworked app-side mempool interface, and validator consensus key rotation in `x/staking`. Key rotation ships enabled for every chain that upgrades — see [Validator Consensus Key Rotation](#validator-consensus-key-rotation) — and requires one line of wiring in `app.go`. Everything else in the new-features list (ML-DSA-65 keys, secp256k1eth keys, config-driven Block-STM wiring) is opt-in.
 
-The Cosmos SDK has migrated in its previous versions, to CometBFT.
-Some functions have been renamed to reflect the naming change.
+## Table of Contents
 
-Following an exhaustive list:
+* [Breaking Changes](#breaking-changes)
+    * [CometBFT Upgrade](#cometbft-upgrade)
+    * [Removed: x/params](#removed-xparams)
+    * [Removed: x/protocolpool](#removed-xprotocolpool)
+    * [Removed: SIGN_MODE_TEXTUAL](#removed-sign_mode_textual)
+    * [Mempool Interface Changes](#mempool-interface-changes)
+    * [Staking: Key Rotation Wiring and Interface Changes](#staking-key-rotation-wiring-and-interface-changes)
+    * [genutil: ExportGenesisFileWithTime Signature](#genutil-exportgenesisfilewithtime-signature)
+    * [Upgrade Handler and Store Migrations](#upgrade-handler-and-store-migrations)
+* [Upgrading from v0.53.x](#upgrading-from-v053x)
+* [New Features and Non-Breaking Changes](#new-features-and-non-breaking-changes)
+    * [Validator Consensus Key Rotation](#validator-consensus-key-rotation)
+    * [ML-DSA-65 Validator Consensus Keys](#ml-dsa-65-validator-consensus-keys)
+    * [ML-DSA-65 Account Keys](#ml-dsa-65-account-keys)
+    * [secp256k1eth Validator Consensus Keys](#secp256k1eth-validator-consensus-keys)
+    * [Block-STM Configuration](#block-stm-configuration)
+* [Behavior Changes Affecting Dapps and Indexers](#behavior-changes-affecting-dapps-and-indexers)
+* [x/feegrant (v0.55.1)](#xfeegrant-v0551)
+    * [Fee Allowance Queue Migration](#fee-allowance-queue-migration)
 
-* `client.TendermintRPC` -> `client.CometRPC`
-* `clitestutil.MockTendermintRPC` -> `clitestutil.MockCometRPC`
-* `clitestutilgenutil.CreateDefaultTendermintConfig` -> `clitestutilgenutil.CreateDefaultCometConfig`
-* Package `client/grpc/tmservice` -> `client/grpc/cmtservice`
+## Breaking Changes
 
-Additionally, the commands and flags mentioning `tendermint` have been renamed to `comet`.
-These commands and flags are still supported for backward compatibility.
+### CometBFT Upgrade
 
-For backward compatibility, the `**/tendermint/**` gRPC services are still supported.
+Cosmos SDK v0.55 requires CometBFT `v0.40.0` (the v0.54.x line shipped with `v0.39.x`, ending at `v0.39.3` in v0.54.3). Bump your app's `go.mod` to match the SDK's pin. Relevant changes in CometBFT v0.40.0:
 
-Additionally, the SDK is starting its abstraction from CometBFT Go types through the codebase:
+* Expanded `MaxSignatureSize` and per-validator `MaxCommitSigBytes` to accommodate post-quantum (ML-DSA-65) signatures.
+* A fix for the application-side mempool (`mempool.type = "app"`, supported since CometBFT v0.39.2 / SDK v0.54.3): the default socket transport was missing the `InsertTx` / `ReapTxs` cases, causing node self-kill ([cometbft#5958](https://github.com/cometbft/cometbft/pull/5958)). Chains using an app-side mempool over the socket transport need v0.40.0.
+* Updated `DefaultBlockParams` ([cometbft#5987](https://github.com/cometbft/cometbft/pull/5987)). This changes defaults for new chains only; existing chains keep their on-chain consensus params.
 
-* The usage of the CometBFT logger has been replaced by the Cosmos SDK logger interface (`cosmossdk.io/log.Logger`).
-* The usage of `github.com/cometbft/cometbft/libs/bytes.HexByte` has been replaced by `[]byte`.
-* Usage of an application genesis (see [genutil](#xgenutil)).
+See the [CometBFT changelog](https://github.com/cometbft/cometbft/blob/main/CHANGELOG.md) for the full list.
 
-#### Enable Vote Extensions
+### Removed: x/params
 
-:::tip
-This is an optional feature that is disabled by default.
-:::
+[#25546](https://github.com/cosmos/cosmos-sdk/pull/25546) removes the `x/params` module entirely (only a tombstone README remains). Module parameters have been managed by each module since v0.47; v0.55 removes the leftover machinery:
 
-Once all the code changes required to implement Vote Extensions are in place,
-they can be enabled by setting the consensus param `Abci.VoteExtensionsEnableHeight`
-to a value greater than zero.
+1. If your app still imports `x/params` (a `paramskeeper.Keeper`, per-module `Subspace`s, or the legacy gov proposal handler), remove that wiring. If the `params` store is still mounted, delete it in your store upgrades (see [Upgrade Handler and Store Migrations](#upgrade-handler-and-store-migrations)). Chains that have not yet migrated legacy subspace params to module-managed params must complete that migration **before** upgrading to v0.55 — the migration code is gone.
 
-In a new chain, this can be done in the `genesis.json` file.
+2. Drop the trailing `exported.Subspace` argument (typically passed as `nil`) from the module constructors that carried it for legacy migrations:
 
-For existing chains this can be done in two ways:
+```go
+// Before                                                          // After
+auth.NewAppModule(cdc, accountKeeper, randGenAccountsFn, nil)      auth.NewAppModule(cdc, accountKeeper, randGenAccountsFn)
+bank.NewAppModule(cdc, bankKeeper, accountKeeper, nil)             bank.NewAppModule(cdc, bankKeeper, accountKeeper)
+gov.NewAppModule(cdc, &govKeeper, accountKeeper, bankKeeper, nil)  gov.NewAppModule(cdc, &govKeeper, accountKeeper, bankKeeper)
+mint.NewAppModule(cdc, mintKeeper, accountKeeper, nil, nil)        mint.NewAppModule(cdc, mintKeeper, accountKeeper, nil)
+slashing.NewAppModule(cdc, keeper, ak, bk, sk, nil, registry)      slashing.NewAppModule(cdc, keeper, ak, bk, sk, registry)
+distr.NewAppModule(cdc, keeper, ak, bk, stakingKeeper, nil)        distr.NewAppModule(cdc, keeper, ak, bk, stakingKeeper)
+staking.NewAppModule(cdc, keeper, ak, bk, nil)                     staking.NewAppModule(cdc, keeper, ak, bk)
+```
 
-* During an upgrade the value is set in an upgrade handler.
-* A governance proposal that changes the consensus param **after a coordinated upgrade has taken place**.
+(`mint.NewAppModule` retains its deprecated `InflationCalculationFn` parameter; only the subspace argument is removed.)
 
-### BaseApp
+### Removed: x/protocolpool
 
-All ABCI methods now accept a pointer to the request and response types defined
-by CometBFT. In addition, they also return errors. An ABCI method should only
-return errors in cases where a catastrophic failure has occurred and the application
-should halt. However, this is abstracted away from the application developer. Any
-handler that an application can define or set that returns an error, will gracefully
-by handled by `BaseApp` on behalf of the application.
+[#26421](https://github.com/cosmos/cosmos-sdk/pull/26421) removes the `x/protocolpool` module and its proto/API surface from the SDK. The `distrkeeper.WithExternalCommunityPool` extension point is removed with it — `x/distribution` always uses its internal `FeePool` community pool again, and `MsgFundCommunityPool` / `MsgCommunityPoolSpend` operate on it directly.
 
-BaseApp calls of `BeginBlock` & `Endblock` are now private but are still exposed
-to the application to define via the `Manager` type. `FinalizeBlock` is public
-and should be used in order to test and run operations. This means that although
-`BeginBlock` & `Endblock` no longer exist in the ABCI interface, they are automatically
-called by `BaseApp` during `FinalizeBlock`. Specifically, the order of operations
-is `BeginBlock` -> `DeliverTx` (for all txs) -> `EndBlock`.
+**Required action** if your app wired `x/protocolpool` (the v0.54 SimApp default):
 
-ABCI++ 2.0 also brings `ExtendVote` and `VerifyVoteExtension` ABCI methods. These
-methods allow applications to extend and verify pre-commit votes. The Cosmos SDK
-allows an application to define handlers for these methods via `ExtendVoteHandler`
-and `VerifyVoteExtensionHandler` respectively. Please see [here](https://docs.cosmos.network/v0.50/build/building-apps/vote-extensions)
-for more info.
+1. Remove all `protocolpool` wiring from `app.go`: the imports, the `ProtocolPoolKeeper` field and its `NewKeeper` call, the `protocolpooltypes.ModuleName` and `protocolpooltypes.ProtocolPoolEscrowAccount` entries in `maccPerms`, the module manager entry, and its entries in the begin-block, end-block, init-genesis, and export orders.
+2. Remove `distrkeeper.WithExternalCommunityPool(app.ProtocolPoolKeeper)` from your `distrkeeper.NewKeeper` call.
+3. Delete the `protocolpool` store in your store upgrades (see [Upgrade Handler and Store Migrations](#upgrade-handler-and-store-migrations)).
+4. Balances held by the protocolpool module accounts are bank state and are **not** migrated automatically. Decide where those funds go and move them in your upgrade handler — e.g. transfer them to the `x/distribution` community pool so community-pool spend proposals keep working.
 
-#### Set PreBlocker
+If your app never wired `x/protocolpool`, no action is needed beyond not being able to import it.
 
-A `SetPreBlocker` method has been added to BaseApp. This is essential for BaseApp to run `PreBlock` which runs before begin blocker other modules, and allows to modify consensus parameters, and the changes are visible to the following state machine logics.
-Read more about other use cases [here](https://github.com/cosmos/cosmos-sdk/blob/main/docs/architecture/adr-068-preblock.md).
+### Removed: SIGN_MODE_TEXTUAL
 
-`depinject` / app di users need to add `x/upgrade` in their `app_config.go` / `app.yml`:
+`SIGN_MODE_TEXTUAL` (proto enum value `2`) and its entire implementation have been removed ([#26456](https://github.com/cosmos/cosmos-sdk/pull/26456)):
 
-```diff
-+ PreBlockers: []string{
-+	upgradetypes.ModuleName,
-+ },
-BeginBlockers: []string{
--	upgradetypes.ModuleName,
-	minttypes.ModuleName,
+* `x/tx/signing/textual/` — all renderers, the CBOR encoder, test data, and internal protos
+* `x/auth/tx/textual.go` and `ConfigOptions.TextualCoinMetadataQueryFn`
+* Ledger + SIGN_MODE_TEXTUAL integration in `client/` flags and tx factory
+
+The proto enum value `2` and string `"SIGN_MODE_TEXTUAL"` are **reserved** to prevent future reuse. ADR-050 is archived.
+
+**Required action** if your app enabled SIGN_MODE_TEXTUAL:
+
+1. Remove `TextualCoinMetadataQueryFn` from your `tx.ConfigOptions`:
+
+    ```go
+    // Before
+    txConfig, err := tx.NewTxConfigWithOptions(cdc, tx.ConfigOptions{
+        TextualCoinMetadataQueryFn: ...,
+    })
+
+    // After — field removed, omit it
+    txConfig, err := tx.NewTxConfigWithOptions(cdc, tx.ConfigOptions{...})
+    ```
+
+2. Remove any `SIGN_MODE_TEXTUAL` cases from signing mode handler switch statements.
+
+3. Remove Ledger wiring that depended on `SIGN_MODE_TEXTUAL`. Client-side root command wiring that constructed a textual-enabled tx config for online mode (as v0.54 SimApp did in `simd/cmd/root.go`) should be deleted as well.
+
+### Mempool Interface Changes
+
+[#25338](https://github.com/cosmos/cosmos-sdk/pull/25338) changes the `types/mempool` interfaces so the mempool stores the gas wanted reported by the ante handler at `CheckTx` time, and block selection uses that value instead of the tx-declared gas limit.
+
+**Required action** if you implement a custom mempool (chains using the SDK's built-in mempools or no app-side mempool just recompile):
+
+* `Insert` gains an `InsertOption` parameter carrying the ante-reported gas: `Insert(context.Context, sdk.Tx, InsertOption) error`.
+* `Iterator.Tx()` now returns a `PooledTx` (`{Tx sdk.Tx; GasWanted uint64}`) instead of `sdk.Tx`.
+* `ExtMempool.SelectBy`'s callback now receives a `PooledTx`: `SelectBy(context.Context, [][]byte, func(PooledTx) bool)`.
+* `ExtMempool.RemoveWithReason` and the `RemoveReason` type, introduced in v0.54, are unchanged.
+
+Custom `PrepareProposal` handlers that iterate the mempool should read gas from `PooledTx.GasWanted` rather than re-deriving it from the tx.
+
+### Staking: Key Rotation Wiring and Interface Changes
+
+`x/staking` now requires a `key_rotation_fee_pool` module account with burn permissions — the staking keeper panics at construction if it is missing (`x/staking/keeper/keeper.go`). Add it to your `maccPerms`:
+
+```go
+maccPerms = map[string][]string{
+    // ...existing entries...
+    stakingtypes.KeyRotationFeePoolName: {authtypes.Burner},
 }
 ```
 
-When using (legacy) application wiring, the following must be added to `app.go`:
+This is required for **all** chains upgrading to v0.55, whether or not validators are expected to use [key rotation](#validator-consensus-key-rotation).
 
-```diff
-+app.ModuleManager.SetOrderPreBlockers(
-+	upgradetypes.ModuleName,
-+)
+Key rotation also touches two staking keeper surfaces that external modules may implement or consume:
 
-app.ModuleManager.SetOrderBeginBlockers(
--	upgradetypes.ModuleName,
-)
+* The `StakingHooks` interface gains `AfterValidatorConsKeyUpdated(ctx context.Context, oldConsAddr, newConsAddr sdk.ConsAddress, valAddr sdk.ValAddress) error`, called when a rotation is applied. Custom `StakingHooks` implementations must add this method (returning `nil` is fine if you don't need the notification).
+* The staking keeper adds `ValidatorByHistoricalConsAddr(ctx, consAddr)`, which resolves a validator from a consensus address it used before a rotation. Modules that map consensus addresses to validators can no longer assume that mapping is immutable — see [Validator Consensus Key Rotation](#validator-consensus-key-rotation).
 
-+ app.SetPreBlocker(app.PreBlocker)
+### genutil: ExportGenesisFileWithTime Signature
 
-// ... //
-
-+func (app *SimApp) PreBlocker(ctx sdk.Context, req *abci.RequestFinalizeBlock) (*sdk.ResponsePreBlock, error) {
-+	return app.ModuleManager.PreBlock(ctx, req)
-+}
-```
-
-#### Events
-
-The log section of `abci.TxResult` is not populated in the case of successful
-msg(s) execution. Instead a new attribute is added to all messages indicating
-the `msg_index` which identifies which events and attributes relate the same
-transaction.
-
-`BeginBlock` & `EndBlock` Events are now emitted through `FinalizeBlock` but have
-an added attribute, `mode=BeginBlock|EndBlock`, to identify if the event belongs
-to `BeginBlock` or `EndBlock`.
-
-### Config files
-
-Confix is a new SDK tool for modifying and migrating configuration of the SDK.
-It is the replacement of the `config.Cmd` command from the `client/config` package.
-
-Use the following command to migrate your configuration:
-
-```bash
-simd config migrate v0.50
-```
-
-If you were using `<appd> config [key]` or `<appd> config [key] [value]` to set and get values from the `client.toml`, replace it with `<appd> config get client [key]` and `<appd> config set client [key] [value]`. The extra verbosity is due to the extra functionalities added in config.
-
-More information about [confix](https://docs.cosmos.network/main/tooling/confix) and how to add it in your application binary in the [documentation](https://docs.cosmos.network/main/tooling/confix).
-
-#### gRPC-Web
-
-gRPC-Web is now listening to the same address and port as the gRPC Gateway API server (default: `localhost:1317`).
-The possibility to listen to a different address has been removed, as well as its settings.
-Use `confix` to clean-up your `app.toml`. A nginx (or alike) reverse-proxy can be set to keep the previous behavior.
-
-#### Database Support
-
-ClevelDB, BoltDB and BadgerDB are not supported anymore. To migrate from a unsupported database to a supported database please use a database migration tool.
-
-### Protobuf
-
-With the deprecation of the Amino JSON codec defined in [cosmos/gogoproto](https://github.com/cosmos/gogoproto) in favor of the protoreflect powered x/tx/aminojson codec, module developers are encouraged verify that their messages have the correct protobuf annotations to deterministically produce identical output from both codecs.
-
-For core SDK types equivalence is asserted by generative testing of [SignableTypes](https://github.com/cosmos/cosmos-sdk/blob/v0.50.0-beta.0/tests/integration/rapidgen/rapidgen.go#L102) in [TestAminoJSON_Equivalence](https://github.com/cosmos/cosmos-sdk/blob/v0.50.0-beta.0/tests/integration/tx/aminojson/aminojson_test.go#L94).
-
-**TODO: summarize proto annotation requirements.**
-
-#### Stringer
-
-The `gogoproto.goproto_stringer = false` annotation has been removed from most proto files. This means that the `String()` method is being generated for types that previously had this annotation. The generated `String()` method uses `proto.CompactTextString` for _stringifying_ structs.
-[Verify](https://github.com/cosmos/cosmos-sdk/pull/13850#issuecomment-1328889651) the usage of the modified `String()` methods and double-check that they are not used in state-machine code.
-
-### SimApp
-
-In this section we describe the changes made in Cosmos SDK' SimApp.
-**These changes are directly applicable to your application wiring.**
-
-#### Module Assertions
-
-Previously, all modules were required to be set in `OrderBeginBlockers`, `OrderEndBlockers` and `OrderInitGenesis / OrderExportGenesis` in `app.go` / `app_config.go`. This is no longer the case, the assertion has been loosened to only require modules implementing, respectively, the `appmodule.HasBeginBlocker`, `appmodule.HasEndBlocker` and `appmodule.HasGenesis` / `module.HasGenesis` interfaces.
-
-#### Module wiring
-
-The following modules `NewKeeper` function now take a `KVStoreService` instead of a `StoreKey`:
-
-* `x/auth`
-* `x/authz`
-* `x/bank`
-* `x/consensus`
-* `x/crisis`
-* `x/distribution`
-* `x/evidence`
-* `x/feegrant`
-* `x/gov`
-* `x/mint`
-* `x/nft`
-* `x/slashing`
-* `x/upgrade`
-
-**Users using `depinject` / app di do not need any changes, this is abstracted for them.**
-
-Users manually wiring their chain need to use the `runtime.NewKVStoreService` method to create a `KVStoreService` from a `StoreKey`:
-
-```diff
-app.ConsensusParamsKeeper = consensusparamkeeper.NewKeeper(
-  appCodec,
-- keys[consensusparamtypes.StoreKey]
-+ runtime.NewKVStoreService(keys[consensusparamtypes.StoreKey]),
-  authtypes.NewModuleAddress(govtypes.ModuleName).String(),
-)
-```
-
-#### Logger
-
-Replace all your CometBFT logger imports by `cosmossdk.io/log`.
-
-Additionally, `depinject` / app di users must now supply a logger through the main `depinject.Supply` function instead of passing it to `appBuilder.Build`.
-
-```diff
-appConfig = depinject.Configs(
-	AppConfig,
-	depinject.Supply(
-		// supply the application options
-		appOpts,
-+		logger,
-	...
-```
-
-```diff
-- app.App = appBuilder.Build(logger, db, traceStore, baseAppOptions...)
-+ app.App = appBuilder.Build(db, traceStore, baseAppOptions...)
-```
-
-User manually wiring their chain need to add the logger argument when creating the `x/bank` keeper.
-
-#### Module Basics
-
-Previously, the `ModuleBasics` was a global variable that was used to register all modules' `AppModuleBasic` implementation.
-The global variable has been removed and the basic module manager can be now created from the module manager.
-
-This is automatically done for `depinject` / app di users, however for supplying different app module implementation, pass them via `depinject.Supply` in the main `AppConfig` (`app_config.go`):
+[#26468](https://github.com/cosmos/cosmos-sdk/pull/26468) consolidates `ExportGenesisFileWithTime`'s arguments so the exported file preserves consensus params (previously they were rebuilt from defaults, dropping the caller's values):
 
 ```go
-depinject.Supply(
-			// supply custom module basics
-			map[string]module.AppModuleBasic{
-				genutiltypes.ModuleName: genutil.NewAppModuleBasic(genutiltypes.DefaultMessageValidator),
-				govtypes.ModuleName: gov.NewAppModuleBasic(
-					[]govclient.ProposalHandler{
-						paramsclient.ProposalHandler,
-					},
-				),
-			},
-		)
+// Before
+func ExportGenesisFileWithTime(genFile, chainID string, validators []cmttypes.GenesisValidator,
+    appState json.RawMessage, genTime time.Time) error
+
+// After — build the AppGenesis yourself; everything you set on it is preserved
+func ExportGenesisFileWithTime(genFile string, appGenesis *types.AppGenesis, genTime time.Time) error
 ```
 
-Users manually wiring their chain need to use the new `module.NewBasicManagerFromManager` function, after the module manager creation, and pass a `map[string]module.AppModuleBasic` as argument for optionally overriding some module's `AppModuleBasic`.
+### Upgrade Handler and Store Migrations
 
-#### AutoCLI
+#### Module Migrations
 
-[`AutoCLI`](https://docs.cosmos.network/main/core/autocli) has been implemented by the SDK for all its module CLI queries. This means chains must add the following in their `root.go` to enable `AutoCLI` in their application:
+Two module consensus-version bumps ship in this release and run automatically via `RunMigrations` in your upgrade handler:
+
+* `x/staking` 5 → 6: adds the `key_rotation_fee` param, defaulting to `1000000` of the bond denom ([#26485](https://github.com/cosmos/cosmos-sdk/pull/26485)). `Params.Validate` requires the fee denom to equal `bond_denom` ([#26613](https://github.com/cosmos/cosmos-sdk/pull/26613)).
+* `x/auth` 6 → 7: adds the `SigVerifyCostMlDsa65` param with its default value ([#26472](https://github.com/cosmos/cosmos-sdk/pull/26472)).
+
+#### Reference Upgrade Handler
+
+A reference upgrade handler for this release (see `simapp/upgrades.go`):
 
 ```go
-if err := autoCliOpts.EnhanceRootCommand(rootCmd); err != nil {
-	panic(err)
+const UpgradeName = "v054-to-v055"
+
+func (app SimApp) RegisterUpgradeHandlers() {
+    app.UpgradeKeeper.SetUpgradeHandler(
+        UpgradeName,
+        func(ctx context.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+            return app.ModuleManager.RunMigrations(ctx, app.Configurator(), fromVM)
+        },
+    )
+
+    upgradeInfo, err := app.UpgradeKeeper.ReadUpgradeInfoFromDisk()
+    if err != nil {
+        panic(err)
+    }
+
+    if upgradeInfo.Name == UpgradeName && !app.UpgradeKeeper.IsSkipHeight(upgradeInfo.Height) {
+        storeUpgrades := storetypes.StoreUpgrades{
+            Added:   []string{},
+            Deleted: []string{"protocolpool"},
+        }
+        app.SetStoreLoader(upgradetypes.UpgradeStoreLoader(upgradeInfo.Height, &storeUpgrades))
+    }
 }
 ```
 
-Where `autoCliOpts` is the autocli options of the app, containing all modules and codecs.
-That value can injected by depinject ([see root_v2.go](https://github.com/cosmos/cosmos-sdk/blob/v0.50.0-beta.0/simapp/simd/cmd/root_v2.go#L49-L67)) or manually provided by the app ([see legacy app.go](https://github.com/cosmos/cosmos-sdk/blob/v0.50.0-beta.0/simapp/app.go#L636-L655)).
+Add `"params"` to `Deleted` as well if your app still had the `x/params` store mounted.
 
-:::warning
-Not doing this will result in all core SDK modules queries not to be included in the binary.
-:::
+## Upgrading from v0.53.x
 
-Additionally `AutoCLI` automatically adds the custom modules commands to the root command for all modules implementing the [`appmodule.AppModule`](https://pkg.go.dev/cosmossdk.io/core/appmodule#AppModule) interface.
-This means, after ensuring all the used modules implement this interface, the following can be removed from your `root.go`:
+Skipping v0.54 and upgrading directly from `v0.53.x` to `v0.55.x` is supported as a single coordinated upgrade: one binary swap, one upgrade handler, one halt height. Work through the [v0.53.x → v0.54.x upgrade reference](https://github.com/cosmos/cosmos-sdk/blob/release/v0.54.x/UPGRADING.md) first — all of its required changes still apply — then apply this guide on top. The v0.54 hop's highlights, so you know what you're signing up for:
 
-```diff
-func txCommand() *cobra.Command {
-	....
-- appd.ModuleBasics.AddTxCommands(cmd)
+* CometBFT `v0.38.x` → `v0.39.x` (LibP2P, `AdaptiveSync`); from v0.53 you jump straight to the `v0.40.0` release v0.55 pins.
+* Consolidation of `cosmossdk.io/x/*` vanity modules into `github.com/cosmos/cosmos-sdk/x/*`, plus the Log v2 and Store v2 moves.
+* `x/gov` keeper-initialization and `GovHooks` interface changes, `x/epochs` and `x/bank` wiring updates, and the `x/circuit` / `x/nft` / `x/crisis` deprecations.
+* IBC v11 (if your chain uses IBC).
+
+Where the two hops interact, land directly on the v0.55 state instead of transiting through v0.54's:
+
+* **Skip transient wiring.** Don't adopt v0.54 reference-app wiring that v0.55 removes in the same hop: the SIGN_MODE_TEXTUAL tx-config setup, `x/protocolpool` (if your v0.53 app didn't already wire it), and `distrkeeper.WithExternalCommunityPool`. Go straight to the v0.55 forms shown in this guide.
+* **Module constructors.** v0.54's constructor signatures still carried the legacy `exported.Subspace` arguments; use the v0.55 signatures from [Removed: x/params](#removed-xparams) directly.
+* **Custom mempools.** Implement the v0.55 `Mempool` interface ([Mempool Interface Changes](#mempool-interface-changes)) directly; don't bother with the v0.54 shape.
+* **Module migrations are cumulative.** `RunMigrations` walks each module from its v0.53 consensus version to the v0.55 target in one pass (`x/auth` 5 → 6 → 7, `x/staking` 5 → 6). No manual intervention is needed beyond the standard upgrade handler.
+* **Store upgrades.** The v0.53 → v0.54 hop required no store additions or deletions, so the combined store upgrade is exactly the snippet in [Upgrade Handler and Store Migrations](#upgrade-handler-and-store-migrations): delete `protocolpool` only if your v0.53 app had wired it, and `params` if its store was still mounted (more likely on a v0.53-era app). Use a single upgrade name, e.g. `v053-to-v055`.
+
+Test the full jump on a mainnet-state export before scheduling it: the two-version migration path gets far less ecosystem mileage than the single-version one.
+
+## New Features and Non-Breaking Changes
+
+These changes are optional to adopt during the upgrade; they are not required for a successful migration. The exception is key rotation, which is active on every v0.55 chain once the required wiring above is in place.
+
+### Validator Consensus Key Rotation
+
+v0.55 adds consensus key rotation to `x/staking` ([#26440](https://github.com/cosmos/cosmos-sdk/pull/26440)): a validator operator can submit `MsgRotateConsPubKey` (wired into the CLI, [#26461](https://github.com/cosmos/cosmos-sdk/pull/26461)) to replace their consensus key without unbonding. Key properties:
+
+* **Fee.** Each rotation charges the `key_rotation_fee` staking param (default `1000000` of the bond denom) from the operator account; the fee is burned via the `key_rotation_fee_pool` module account.
+* **Rate limit.** One rotation per validator per unbonding period.
+* **Applied in the end blocker.** The rotation is scheduled by the msg server and applied at the end of the block; CometBFT is informed through a validator-set update.
+* **Evidence and slashing.** Equivocation evidence against a rotated-away (historical) consensus address remains attributable to the validator until the evidence is no longer admissible — i.e. until both `evidence.max_age_num_blocks` and `evidence.max_age_duration` have elapsed since the rotation, which can be later than the unbonding time ([#26481](https://github.com/cosmos/cosmos-sdk/pull/26481), [#26616](https://github.com/cosmos/cosmos-sdk/pull/26616)). Slashing signing info is migrated to the active consensus key. Governance changes that extend the evidence-age params after a rotation's expiry has been computed are not retroactively applied; chains should account for this when tuning evidence params.
+* **Genesis.** Rotation history and pending-rotation state are included in staking genesis import/export ([#26471](https://github.com/cosmos/cosmos-sdk/pull/26471)); genesis export tooling that parses staking genesis JSON should expect the new fields.
+* **Events.** `rotate_cons_pubkey` is emitted when a rotation is scheduled (including apply height, maturity time, evidence-expiry time/height, and the burned fee) and `apply_cons_pubkey_rotation` when it is applied (validator, old and new consensus addresses) ([#26619](https://github.com/cosmos/cosmos-sdk/pull/26619)).
+
+Indexers, exchanges, and monitoring that key validators by consensus address must handle the mapping changing over a validator's lifetime. On-chain, `keeper.ValidatorByHistoricalConsAddr` resolves a validator from a rotated-away consensus address.
+
+Chains built on the enterprise `x/poa` module have their own `MsgRotateConsPubKey` with different semantics — no fee, no rate limit, an admin override, and a same-block swap with no rotation history. Because the old consensus address is gone immediately, modules that attribute `LastCommit` signatures or vote extensions by consensus address need extra care across the swap; see the PoA guide below for the caveats and the operator runbook.
+
+For an overview of key rotation and the operator procedures, see [Key rotation](https://docs.cosmos.network/sdk/latest/keys/key-rotation), [Rotate a consensus key, Staking](https://docs.cosmos.network/sdk/latest/keys/rotate-validator-key), and [Rotate a consensus key, PoA](https://docs.cosmos.network/sdk/latest/keys/rotate-validator-key-poa).
+
+### ML-DSA-65 Validator Consensus Keys
+
+Cosmos SDK v0.55 registers the NIST ML-DSA-65 (FIPS 204) post-quantum signature scheme as a supported validator consensus key type ([#26436](https://github.com/cosmos/cosmos-sdk/pull/26436)). The new `cosmos.crypto.mldsa65.PubKey` / `PrivKey` proto messages, Amino routes (`cometbft/PubKeyMlDsa65`, `cometbft/PrivKeyMlDsa65`), interface-registry registration, multisig amino route, and `hd.MlDsa65Type` constant are all enabled by default.
+
+**Action required:** none. Existing chains continue to accept only the consensus key types listed in `genesis.consensus_params.validator.pub_key_types` (still `["ed25519"]` by default). No state-machine-relevant behavior changes for chains that do not opt in.
+
+**To opt in (new chains):** set `genesis.consensus_params.validator.pub_key_types` to `["ml_dsa_65"]` (or a list including it). Validators must then submit `MsgCreateValidator` with a `mldsa65.PubKey`. The `init` and `testnet` commands accept `--consensus-key-algo ml_dsa_65` to generate matching validator files ([#26604](https://github.com/cosmos/cosmos-sdk/pull/26604)). Test harnesses can use the new `testutil/network.Config.ValidatorConsensusKeyType` field together with `genutil.InitializeNodeValidatorFilesFromMnemonicWithKeyType` to spin up an in-process testnet pinned to ML-DSA-65.
+
+**Operational considerations:** ML-DSA-65 keys and signatures are substantially larger than ed25519 (pubkey 1952 bytes vs 32, signature 3309 bytes vs 64). Chains enabling this key type should review `consensus_params.block.max_bytes` and gossip framing limits accordingly. The cometbft commit lift in this release expanded `MaxSignatureSize` and the per-validator `MaxCommitSigBytes` to accommodate the larger signatures; downstream applications relying on the previous fixed values may need to be re-examined.
+
+**Warning — IBC counterparties must upgrade first.** IBC light clients on counterparty chains verify your validator set's commit signatures using the counterparty's own compiled-in crypto. A counterparty running a stack that predates ML-DSA-65 support cannot verify signatures from the new key type: once validators holding sufficient voting power sign with it, your headers fail verification there, IBC packet flow with that chain stops, and the client eventually expires. Before enabling a new consensus key type on a chain with live IBC connections, coordinate so every counterparty chain is running a CometBFT/SDK stack that can verify it — the counterparty only needs the verification code on its nodes, not the key type in its own `pub_key_types`.
+
+Existing chains can combine this with [key rotation](#validator-consensus-key-rotation) to move validators to post-quantum keys: add `ml_dsa_65` to `pub_key_types` via a consensus-params update, then have validators rotate.
+
+For the concepts and operator guides, see [Post-quantum keys](https://docs.cosmos.network/sdk/latest/keys/post-quantum-keys), [Enable ML-DSA keys](https://docs.cosmos.network/sdk/latest/keys/enable-ml-dsa-keys), and [Migrate a validator to ML-DSA](https://docs.cosmos.network/sdk/latest/keys/migrate-validator-ml-dsa).
+
+### ML-DSA-65 Account Keys
+
+[#26472](https://github.com/cosmos/cosmos-sdk/pull/26472) extends ML-DSA-65 support to user account keys: keyring creation and mnemonic recovery (`--algo ml_dsa_65`), transaction signing and verification, and a new ante-handler gas cost param `SigVerifyCostMlDsa65` (added to `x/auth` params by the automatic 6 → 7 migration). No action is required; accounts using existing key types are unaffected.
+
+See [Create an ML-DSA account](https://docs.cosmos.network/sdk/latest/keys/create-ml-dsa-account) and [Post-quantum keys](https://docs.cosmos.network/sdk/latest/keys/post-quantum-keys).
+
+### secp256k1eth Validator Consensus Keys
+
+[#26615](https://github.com/cosmos/cosmos-sdk/pull/26615) adds `crypto/keys/secp256k1eth`, wrapping CometBFT's Ethereum-style secp256k1 consensus key implementation with SDK codec registration. Intended for EVM-compatible chains that want validator consensus addresses derived the Ethereum way; opt in via `genesis.consensus_params.validator.pub_key_types`.
+
+The IBC counterparty warning from the [ML-DSA-65 section](#ml-dsa-65-validator-consensus-keys) applies here too: counterparty chains must run a stack that can verify secp256k1eth signatures before your validators adopt the key type, or IBC connections with them will break.
+
+See [Post-quantum keys](https://docs.cosmos.network/sdk/latest/keys/post-quantum-keys) for how the consensus key types compare.
+
+### Block-STM Configuration
+
+Block-STM parallel execution itself is not new — the engine (`baseapp/txnrunner`) and the `SetBlockSTMTxRunner` hook shipped in v0.54.x, wired programmatically per chain. v0.55 adds standard operator-facing configuration ([#26208](https://github.com/cosmos/cosmos-sdk/pull/26208)): `block-executor` (`"sequential"`, the default, or `"block-stm"`), `block-stm-workers`, and `block-stm-pre-estimate` in `app.toml`, plus a `baseapp/blockexec` helper that resolves them and installs the runner. Chains that already call `SetBlockSTMTxRunner` directly can keep that wiring or switch to the helper.
+
+To adopt the config-driven wiring, call `blockexec.Apply` after creating your store keys (see `simapp/app.go`):
+
+```go
+stores := make([]storetypes.StoreKey, 0, len(keys))
+for _, k := range keys {
+    stores = append(stores, k)
 }
-```
-
-```diff
-func queryCommand() *cobra.Command {
-	....
-- appd.ModuleBasics.AddQueryCommands(cmd)
-}
-```
-
-### Packages
-
-#### Math
-
-References to `types/math.go` which contained aliases for math types aliasing the `cosmossdk.io/math` package have been removed.
-Import directly the `cosmossdk.io/math` package instead.
-
-#### Store
-
-References to `types/store.go` which contained aliases for store types have been remapped to point to appropriate `store/types`, hence the `types/store.go` file is no longer needed and has been removed.
-
-##### Extract Store to a standalone module
-
-The `store` module is extracted to have a separate go.mod file which allows it be a standalone module.
-All the store imports are now renamed to use `cosmossdk.io/store` instead of `github.com/cosmos/cosmos-sdk/store` across the SDK.
-
-##### Streaming
-
-[ADR-38](https://docs.cosmos.network/main/architecture/adr-038-state-listening) has been implemented in the SDK.
-
-To continue using state streaming, replace `streaming.LoadStreamingServices` by the following in your `app.go`:
-
-```go
-if err := app.RegisterStreamingServices(appOpts, app.kvStoreKeys()); err != nil {
-	panic(err)
-}
-```
-
-#### Client
-
-The return type of the interface method `TxConfig.SignModeHandler()` has been changed from `x/auth/signing.SignModeHandler` to `x/tx/signing.HandlerMap`. This change is transparent to most users as the `TxConfig` interface is typically implemented by private `x/auth/tx.config` struct (as returned by `auth.NewTxConfig`) which has been updated to return the new type. If users have implemented their own `TxConfig` interface, they will need to update their implementation to return the new type.
-
-##### Textual sign mode
-
-A new sign mode is available in the SDK that produces more human readable output, currently only available on Ledger
-devices but soon to be implemented in other UIs. 
-
-:::tip
-This sign mode does not allow offline signing
-:::
-
-When using (legacy) application wiring, the following must be added to `app.go` after setting the app's bank keeper:
-
-```go
-	enabledSignModes := append(tx.DefaultSignModes, sigtypes.SignMode_SIGN_MODE_TEXTUAL)
-	txConfigOpts := tx.ConfigOptions{
-		EnabledSignModes:           enabledSignModes,
-		TextualCoinMetadataQueryFn: txmodule.NewBankKeeperCoinMetadataQueryFn(app.BankKeeper),
-	}
-	txConfig, err := tx.NewTxConfigWithOptions(
-		appCodec,
-		txConfigOpts,
-	)
-	if err != nil {
-		log.Fatalf("Failed to create new TxConfig with options: %v", err)
-	}
-	app.txConfig = txConfig
-```
-
-When using `depinject` / `app di`, **it's enabled by default** if there's a bank keeper present.
-
-And in the application client (usually `root.go`):
-
-```go
-	if !clientCtx.Offline {
-		txConfigOpts.EnabledSignModes = append(txConfigOpts.EnabledSignModes, signing.SignMode_SIGN_MODE_TEXTUAL)
-		txConfigOpts.TextualCoinMetadataQueryFn = txmodule.NewGRPCCoinMetadataQueryFn(clientCtx)
-		txConfigWithTextual, err := tx.NewTxConfigWithOptions(
-			codec.NewProtoCodec(clientCtx.InterfaceRegistry),
-			txConfigOpts,
-		)
-		if err != nil {
-			return err
-		}
-		clientCtx = clientCtx.WithTxConfig(txConfigWithTextual)
-	}
-```
-
-When using `depinject` / `app di`, the a tx config should be recreated from the `txConfigOpts` to use `NewGRPCCoinMetadataQueryFn` instead of depending on the bank keeper (that is used in the server).
-
-To learn more see the [docs](https://docs.cosmos.network/main/learn/advanced/transactions#sign_mode_textual) and the [ADR-050](https://docs.cosmos.network/main/build/architecture/adr-050-sign-mode-textual).
-
-### Modules
-
-#### `**all**`
-
-* [RFC 001](https://docs.cosmos.network/main/rfc/rfc-001-tx-validation) has defined a simplification of the message validation process for modules.
-  The `sdk.Msg` interface has been updated to not require the implementation of the `ValidateBasic` method.
-  It is now recommended to validate message directly in the message server. When the validation is performed in the message server, the `ValidateBasic` method on a message is no longer required and can be removed.
-
-* Messages no longer need to implement the `LegacyMsg` interface and implementations of `GetSignBytes` can be deleted. Because of this change, global legacy Amino codec definitions and their registration in `init()` can safely be removed as well.
-
-* The `AppModuleBasic` interface has been simplified. Defining `GetTxCmd() *cobra.Command` and `GetQueryCmd() *cobra.Command` is no longer required. The module manager detects when module commands are defined. If AutoCLI is enabled, `EnhanceRootCommand()` will add the auto-generated commands to the root command, unless a custom module command is defined and register that one instead.
-
-* The following modules' `Keeper` methods now take in a `context.Context` instead of `sdk.Context`. Any module that has an interfaces for them (like "expected keepers") will need to update and re-generate mocks if needed:
-
-    * `x/authz`
-    * `x/bank`
-    * `x/mint`
-    * `x/crisis`
-    * `x/distribution`
-    * `x/evidence`
-    * `x/gov`
-    * `x/slashing`
-    * `x/upgrade`
-
-* `BeginBlock` and `EndBlock` have changed their signature, so it is important that any module implementing them are updated accordingly.
-
-```diff
-- BeginBlock(sdk.Context, abci.RequestBeginBlock)
-+ BeginBlock(context.Context) error
-```
-
-```diff
-- EndBlock(sdk.Context, abci.RequestEndBlock) []abci.ValidatorUpdate
-+ EndBlock(context.Context) error
-```
-
-In case a module requires to return `abci.ValidatorUpdate` from `EndBlock`, it can use the `HasABCIEndBlock` interface instead.
-
-```diff
-- EndBlock(sdk.Context, abci.RequestEndBlock) []abci.ValidatorUpdate
-+ EndBlock(context.Context) ([]abci.ValidatorUpdate, error)
-```
-
-:::tip
-It is possible to ensure that a module implements the correct interfaces by using compiler assertions in your `x/{moduleName}/module.go`:
-
-```go
-var (
-	_ module.AppModuleBasic      = (*AppModule)(nil)
-	_ module.AppModuleSimulation = (*AppModule)(nil)
-	_ module.HasGenesis          = (*AppModule)(nil)
-
-	_ appmodule.AppModule        = (*AppModule)(nil)
-	_ appmodule.HasBeginBlocker  = (*AppModule)(nil)
-	_ appmodule.HasEndBlocker    = (*AppModule)(nil)
-	...
+blockexec.Apply(bApp, appOpts, stores, txConfig.TxDecoder(),
+    func(storetypes.MultiStore) string { return sdk.DefaultBondDenom },
 )
 ```
 
-Read more on those interfaces [here](https://docs.cosmos.network/v0.50/building-modules/module-manager#application-module-interfaces).
+`Apply` resolves the executor from `app.toml`/flags and installs the corresponding `TxRunner`; with the default `sequential` executor it preserves today's behavior, so the wiring is safe to add unconditionally. Block-STM is incompatible with the block gas meter (disabled by default since v0.54): `Apply` disables the meter automatically when `block-stm` is selected, but chains wiring `SetBlockSTMTxRunner` directly must call `SetDisableBlockGasMeter(true)` first or the runner installation panics.
 
-:::
+Switching a running chain's executor is a per-node setting with identical state-transition results, but treat the first enablement as an operational rollout: test with your workload before flipping validators.
 
-* `GetSigners()` is no longer required to be implemented on `Msg` types. The SDK will automatically infer the signers from the `Signer` field on the message. The signer field is required on all messages unless using a custom signer function.
+## Behavior Changes Affecting Dapps and Indexers
 
-To find out more please read the [signer field](../../build/building-modules/05-protobuf-annotations.md#signer) & [here](https://github.com/cosmos/cosmos-sdk/blob/7352d0bce8e72121e824297df453eb1059c28da8/docs/docs/build/building-modules/02-messages-and-queries.md#L40) documentation.
-<!-- Link to docs once redeployed -->
+Observable changes between v0.54.x and v0.55.x that don't require code changes but may affect downstream consumers:
 
-#### `x/auth`
+* **Block selection uses ante-reported gas.** Proposals are packed using the gas wanted returned by the ante handler at `CheckTx` time rather than the tx-declared gas limit ([#25338](https://github.com/cosmos/cosmos-sdk/pull/25338)). Block composition can differ for txs whose ante-reported gas diverges from their declared limit.
+* **Staking emits key-rotation events** (`rotate_cons_pubkey`, `apply_cons_pubkey_rotation`), and validator consensus addresses can change over time ([#26619](https://github.com/cosmos/cosmos-sdk/pull/26619)).
+* **`x/gov` `proposal_messages` event attribute** no longer has a leading comma ([#26353](https://github.com/cosmos/cosmos-sdk/pull/26353)).
+* **`x/authz` prunes at most 200 expired grants per begin block** ([#26588](https://github.com/cosmos/cosmos-sdk/pull/26588)); mass-expiry cleanup now spreads across blocks.
+* **`x/distribution` reward withdrawals to blocked addresses** during begin/end block fall back to the delegator/validator owner and then the community pool instead of failing ([#26406](https://github.com/cosmos/cosmos-sdk/pull/26406)). User-initiated withdrawals to blocked addresses still return `ErrUnauthorized`.
+* **`x/feegrant` `Allowances` and `AllowancesByGranter` queries** now honor `PageRequest.offset` and `count_total` correctly ([#26596](https://github.com/cosmos/cosmos-sdk/pull/26596)); clients that compensated for the old off-by-page results should re-check.
 
-For ante handler construction via `ante.NewAnteHandler`, the field `ante.HandlerOptions.SignModeHandler` has been updated to `x/tx/signing/HandlerMap` from `x/auth/signing/SignModeHandler`. Callers typically fetch this value from `client.TxConfig.SignModeHandler()` (which is also changed) so this change should be transparent to most users.
+## x/feegrant (v0.55.1)
 
-#### `x/capability`
+### Fee Allowance Queue Migration
 
-The capability module has been moved to [cosmos/ibc-go](https://github.com/cosmos/ibc-go). IBC v8 will contain the necessary changes to incorporate the new module location. In your `app.go`, you must import the capability module from the new location:
+On chains that upgraded from v0.53.x or earlier, fee allowance expiry queue entries (`FeeAllowanceQueue`, prefix `0x01`) may have an empty value. The standalone `cosmossdk.io/x/feegrant` module (v0.1.x, v0.2.0) and the v1 → v2 store migration wrote these entries ([#26944](https://github.com/cosmos/cosmos-sdk/pull/26944)). The keeper reads the queue with `collections.BoolValue`, which cannot decode an empty value, so `RemoveExpiredAllowances` returns an error from the feegrant `EndBlocker` at the first block after such an entry expires.
 
-```diff
-+	"github.com/cosmos/ibc-go/modules/capability"
-+	capabilitykeeper "github.com/cosmos/ibc-go/modules/capability/keeper"
-+	capabilitytypes "github.com/cosmos/ibc-go/modules/capability/types"
--	"github.com/cosmos/cosmos-sdk/x/capability/types"
--	capabilitykeeper "github.com/cosmos/cosmos-sdk/x/capability/keeper"
--	capabilitytypes "github.com/cosmos/cosmos-sdk/x/capability/types"
-```
+A chain is affected if both of the following apply:
 
-Similar to previous versions, your module manager must include the capability module.
+* it upgraded from v0.53.x or earlier to a v0.54.x or v0.55.x release without this migration, and
+* fee grants with an expiration were created before that upgrade and have not yet expired.
 
-```go
-app.ModuleManager = module.NewManager(
-	capability.NewAppModule(encodingConfig.Codec, *app.CapabilityKeeper, true),
-	// remaining modules
-)
-```
+Chains that started on v0.54 or later are not affected, and grants without an expiration never create a queue entry. Any entry under prefix `0x01` of the feegrant store with an empty value marks an affected chain.
 
-#### `x/genutil`
+The feegrant consensus version goes from 2 to 3. `Migrate2to3` runs through `RunMigrations` in the upgrade handler and rewrites every queue entry that has an empty value to an encoded `true`. Entries that already store a value stay unchanged. The v1 → v2 migration now writes an encoded `true` as well.
 
-The Cosmos SDK has migrated from a CometBFT genesis to a application managed genesis file.
-The genesis is now fully handled by `x/genutil`. This has no consequences for running chains:
-
-* Importing a CometBFT genesis is still supported.
-* Exporting a genesis now exports the genesis as an application genesis.
-
-When needing to read an application genesis, use the following helpers from the `x/genutil/types` package:
-
-```go
-// AppGenesisFromReader reads the AppGenesis from the reader.
-func AppGenesisFromReader(reader io.Reader) (*AppGenesis, error)
-
-// AppGenesisFromFile reads the AppGenesis from the provided file.
-func AppGenesisFromFile(genFile string) (*AppGenesis, error)
-```
-
-#### `x/gov`
-
-##### Expedited Proposals
-
-The `gov` v1 module now supports expedited governance proposals. When a proposal is expedited, the voting period will be shortened to `ExpeditedVotingPeriod` parameter. An expedited proposal must have an higher voting threshold than a classic proposal, that threshold is defined with the `ExpeditedThreshold` parameter.
-
-##### Cancelling Proposals
-
-The `gov` module now supports cancelling governance proposals. When a proposal is canceled, all the deposits of the proposal are either burnt or sent to `ProposalCancelDest` address. The deposits burn rate will be determined by a new parameter called `ProposalCancelRatio` parameter.
-
-```text
-1. deposits * proposal_cancel_ratio will be burned or sent to `ProposalCancelDest` address , if `ProposalCancelDest` is empty then deposits will be burned.
-2. deposits * (1 - proposal_cancel_ratio) will be sent to depositors.
-```
-
-By default, the new `ProposalCancelRatio` parameter is set to `0.5` during migration and `ProposalCancelDest` is set to empty string (i.e. burnt).
-
-#### `x/evidence`
-
-##### Extract evidence to a standalone module
-
-The `x/evidence` module is extracted to have a separate go.mod file which allows it be a standalone module.
-All the evidence imports are now renamed to use `cosmossdk.io/x/evidence` instead of `github.com/cosmos/cosmos-sdk/x/evidence` across the SDK.
-
-#### `x/nft`
-
-##### Extract nft to a standalone module
-
-The `x/nft` module is extracted to have a separate go.mod file which allows it to be a standalone module.
-All the evidence imports are now renamed to use `cosmossdk.io/x/nft` instead of `github.com/cosmos/cosmos-sdk/x/nft` across the SDK.
-
-#### x/feegrant
-
-##### Extract feegrant to a standalone module
-
-The `x/feegrant` module is extracted to have a separate go.mod file which allows it to be a standalone module.
-All the feegrant imports are now renamed to use `cosmossdk.io/x/feegrant` instead of `github.com/cosmos/cosmos-sdk/x/feegrant` across the SDK.
-
-#### `x/upgrade`
-
-##### Extract upgrade to a standalone module
-
-The `x/upgrade` module is extracted to have a separate go.mod file which allows it to be a standalone module.
-All the upgrade imports are now renamed to use `cosmossdk.io/x/upgrade` instead of `github.com/cosmos/cosmos-sdk/x/upgrade` across the SDK.
-
-### Tooling
-
-#### Rosetta
-
-Rosetta has moved to it's own [repo](https://github.com/cosmos/rosetta) and not imported by the Cosmos SDK SimApp by default.
-Any user who is interested on using the tool can connect it standalone to any node without the need to add it as part of the node binary.
-
-The rosetta tool also allows multi chain connections.
+Affected chains must run this migration before the earliest empty-valued entry expires.

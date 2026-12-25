@@ -3,27 +3,29 @@ package ante_test
 import (
 	"fmt"
 	"testing"
+	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
-
-	storetypes "cosmossdk.io/store/types"
+	"go.uber.org/mock/gomock"
 
 	"github.com/cosmos/cosmos-sdk/codec"
 	"github.com/cosmos/cosmos-sdk/crypto/keys/ed25519"
+	"github.com/cosmos/cosmos-sdk/crypto/keys/mldsa65"
 	kmultisig "github.com/cosmos/cosmos-sdk/crypto/keys/multisig"
 	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256r1"
 	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
 	"github.com/cosmos/cosmos-sdk/crypto/types/multisig"
+	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	"github.com/cosmos/cosmos-sdk/testutil/testdata"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
+	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	"github.com/cosmos/cosmos-sdk/types/tx/signing"
 	"github.com/cosmos/cosmos-sdk/x/auth/ante"
 	"github.com/cosmos/cosmos-sdk/x/auth/migrations/legacytx"
 	authsign "github.com/cosmos/cosmos-sdk/x/auth/signing"
 	authtx "github.com/cosmos/cosmos-sdk/x/auth/tx"
-	txmodule "github.com/cosmos/cosmos-sdk/x/auth/tx/config"
 	"github.com/cosmos/cosmos-sdk/x/auth/types"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 )
@@ -71,6 +73,69 @@ func TestSetPubKey(t *testing.T) {
 	}
 }
 
+// TestSetPubKey_UnorderedNoEvents tests that when the tx is unordered, the sequence event is not emitted.
+func TestSetPubKey_UnorderedNoEvents(t *testing.T) {
+	suite := SetupTestSuite(t, true)
+	suite.txBuilder = suite.clientCtx.TxConfig.NewTxBuilder()
+
+	// prepare accounts for tx
+	priv1, _, addr1 := testdata.KeyTestPubAddr()
+	acc := suite.accountKeeper.NewAccountWithAddress(suite.ctx, addr1)
+	require.NoError(t, acc.SetAccountNumber(uint64(1000)))
+	suite.accountKeeper.SetAccount(suite.ctx, acc)
+	require.NoError(t, suite.txBuilder.SetMsgs(testdata.NewTestMsg(addr1)))
+
+	privs, accNums, accSeqs := []cryptotypes.PrivKey{priv1}, []uint64{0}, []uint64{0}
+	tx, err := suite.CreateTestUnorderedTx(suite.ctx, privs, accNums, accSeqs, suite.ctx.ChainID(), signing.SignMode_SIGN_MODE_DIRECT, true, time.Unix(100, 0))
+	require.NoError(t, err)
+
+	spkd := ante.NewSetPubKeyDecorator(suite.accountKeeper)
+	antehandler := sdk.ChainAnteDecorators(spkd)
+
+	ctx, err := antehandler(suite.ctx.WithBlockTime(time.Unix(95, 0)), tx, false)
+	require.NoError(t, err)
+	events := ctx.EventManager().Events()
+	for _, event := range events {
+		// if this event were emitted, the tx search by address/sequence would break when an unordered
+		// transaction uses the same sequence number as another transaction from the same sender.
+		require.NotContains(t, event.Attributes, sdk.AttributeKeyAccountSequence)
+	}
+}
+
+func TestSetPubKey_SignerInfoCountMismatch(t *testing.T) {
+	suite := SetupTestSuite(t, true)
+
+	// Build a raw tx with 2 SignerInfos but an empty body (0 message signers).
+	// This mimics an attacker injecting extra SignerInfos to trigger an
+	// index-out-of-range panic in the pubkeys loop.
+	single := &txtypes.ModeInfo{Sum: &txtypes.ModeInfo_Single_{Single: &txtypes.ModeInfo_Single{Mode: signing.SignMode_SIGN_MODE_DIRECT}}}
+	authInfo := &txtypes.AuthInfo{
+		SignerInfos: []*txtypes.SignerInfo{{ModeInfo: single}, {ModeInfo: single}},
+		Fee:         &txtypes.Fee{GasLimit: 200000},
+	}
+	authInfoBz, err := authInfo.Marshal()
+	require.NoError(t, err)
+
+	bodyBz, err := (&txtypes.TxBody{}).Marshal()
+	require.NoError(t, err)
+
+	raw := &txtypes.TxRaw{
+		BodyBytes:     bodyBz,
+		AuthInfoBytes: authInfoBz,
+		Signatures:    [][]byte{[]byte("sig1"), []byte("sig2")},
+	}
+	txBz, err := raw.Marshal()
+	require.NoError(t, err)
+
+	decodedTx, err := suite.clientCtx.TxConfig.TxDecoder()(txBz)
+	require.NoError(t, err)
+
+	spkd := ante.NewSetPubKeyDecorator(suite.accountKeeper)
+	noopNext := func(ctx sdk.Context, _ sdk.Tx, _ bool) (sdk.Context, error) { return ctx, nil }
+	_, err = spkd.AnteHandle(suite.ctx, decodedTx, false, noopNext)
+	require.ErrorIs(t, err, sdkerrors.ErrTxDecode)
+}
+
 func TestConsumeSignatureVerificationGas(t *testing.T) {
 	suite := SetupTestSuite(t, true)
 	params := types.DefaultParams()
@@ -78,11 +143,13 @@ func TestConsumeSignatureVerificationGas(t *testing.T) {
 
 	p := types.DefaultParams()
 	skR1, _ := secp256r1.GenPrivKey()
+	skMlDsa65, err := mldsa65.GenPrivKey()
+	require.NoError(t, err)
 	pkSet1, sigSet1 := generatePubKeysAndSignatures(5, msg, false)
 	multisigKey1 := kmultisig.NewLegacyAminoPubKey(2, pkSet1)
 	multisignature1 := multisig.NewMultisig(len(pkSet1))
 	expectedCost1 := expectedGasCostByKeys(pkSet1)
-	for i := 0; i < len(pkSet1); i++ {
+	for i := range pkSet1 {
 		stdSig := legacytx.StdSignature{PubKey: pkSet1[i], Signature: sigSet1[i]} //nolint:staticcheck // SA1019: legacytx.StdSignature is deprecated
 		sigV2, err := legacytx.StdSignatureToSignatureV2(suite.clientCtx.LegacyAmino, stdSig)
 		require.NoError(t, err)
@@ -102,9 +169,10 @@ func TestConsumeSignatureVerificationGas(t *testing.T) {
 		gasConsumed uint64
 		shouldErr   bool
 	}{
-		{"PubKeyEd25519", args{storetypes.NewInfiniteGasMeter(), nil, ed25519.GenPrivKey().PubKey(), params}, p.SigVerifyCostED25519, true},
+		{"PubKeyEd25519", args{storetypes.NewInfiniteGasMeter(), nil, ed25519.GenPrivKey().PubKey(), params}, p.SigVerifyCostED25519, false},
 		{"PubKeySecp256k1", args{storetypes.NewInfiniteGasMeter(), nil, secp256k1.GenPrivKey().PubKey(), params}, p.SigVerifyCostSecp256k1, false},
 		{"PubKeySecp256r1", args{storetypes.NewInfiniteGasMeter(), nil, skR1.PubKey(), params}, p.SigVerifyCostSecp256r1(), false},
+		{"PubKeyMlDsa65", args{storetypes.NewInfiniteGasMeter(), nil, skMlDsa65.PubKey(), params}, p.SigVerifyCostMlDsa65, false},
 		{"Multisig", args{storetypes.NewInfiniteGasMeter(), multisignature1, multisigKey1, params}, expectedCost1, false},
 		{"unknown key", args{storetypes.NewInfiniteGasMeter(), nil, nil, params}, 0, true},
 	}
@@ -125,16 +193,38 @@ func TestConsumeSignatureVerificationGas(t *testing.T) {
 	}
 }
 
+func TestConsumeMultisignatureVerificationGasMalformedBitArray(t *testing.T) {
+	params := types.DefaultParams()
+	pkSet, _ := generatePubKeysAndSignatures(3, []byte{1, 2, 3, 4}, false)
+	multisigKey := kmultisig.NewLegacyAminoPubKey(2, pkSet)
+
+	// more set bits than supplied signatures.
+	tooManyBits := multisig.NewMultisig(3)
+	tooManyBits.BitArray.SetIndex(0, true)
+	tooManyBits.BitArray.SetIndex(1, true)
+	tooManyBits.BitArray.SetIndex(2, true)
+
+	// bit array larger than the key set.
+	oversizedBits := &signing.MultiSignatureData{BitArray: cryptotypes.NewCompactBitArray(4)}
+	oversizedBits.BitArray.SetIndex(3, true)
+
+	for name, sig := range map[string]*signing.MultiSignatureData{
+		"more bits than signatures": tooManyBits,
+		"bit array exceeds key set": oversizedBits,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Error(t, ante.ConsumeMultisignatureVerificationGas(storetypes.NewInfiniteGasMeter(), sig, multisigKey, params, 0))
+		})
+	}
+}
+
 func TestSigVerification(t *testing.T) {
 	suite := SetupTestSuite(t, true)
 	suite.txBankKeeper.EXPECT().DenomMetadata(gomock.Any(), gomock.Any()).Return(&banktypes.QueryDenomMetadataResponse{}, nil).AnyTimes()
 
-	enabledSignModes := []signing.SignMode{signing.SignMode_SIGN_MODE_DIRECT, signing.SignMode_SIGN_MODE_TEXTUAL, signing.SignMode_SIGN_MODE_LEGACY_AMINO_JSON}
-	// Since TEXTUAL is not enabled by default, we create a custom TxConfig
-	// here which includes it.
+	enabledSignModes := []signing.SignMode{signing.SignMode_SIGN_MODE_DIRECT, signing.SignMode_SIGN_MODE_LEGACY_AMINO_JSON}
 	txConfigOpts := authtx.ConfigOptions{
-		TextualCoinMetadataQueryFn: txmodule.NewGRPCCoinMetadataQueryFn(suite.clientCtx),
-		EnabledSignModes:           enabledSignModes,
+		EnabledSignModes: enabledSignModes,
 	}
 	var err error
 	suite.clientCtx.TxConfig, err = authtx.NewTxConfigWithOptions(
@@ -170,8 +260,7 @@ func TestSigVerification(t *testing.T) {
 
 	spkd := ante.NewSetPubKeyDecorator(suite.accountKeeper)
 	txConfigOpts = authtx.ConfigOptions{
-		TextualCoinMetadataQueryFn: txmodule.NewBankKeeperCoinMetadataQueryFn(suite.txBankKeeper),
-		EnabledSignModes:           enabledSignModes,
+		EnabledSignModes: enabledSignModes,
 	}
 	anteTxConfig, err := authtx.NewTxConfigWithOptions(
 		codec.NewProtoCodec(suite.encCfg.InterfaceRegistry),
@@ -229,7 +318,7 @@ func TestSigVerification(t *testing.T) {
 						},
 						Sequence: tc.accSeqs[0],
 					}
-					suite.txBuilder.SetSignatures(txSigs...)
+					require.NoError(t, suite.txBuilder.SetSignatures(txSigs...))
 					tx = suite.txBuilder.GetTx()
 				}
 
@@ -268,6 +357,8 @@ func TestSigIntegration(t *testing.T) {
 }
 
 func runSigDecorators(t *testing.T, params types.Params, _ bool, privs ...cryptotypes.PrivKey) (storetypes.Gas, error) {
+	t.Helper()
+
 	suite := SetupTestSuite(t, true)
 	suite.txBuilder = suite.clientCtx.TxConfig.NewTxBuilder()
 
@@ -316,8 +407,21 @@ func runSigDecorators(t *testing.T, params types.Params, _ bool, privs ...crypto
 	return after - before, err
 }
 
-func TestIncrementSequenceDecorator(t *testing.T) {
+func TestIncrementSequenceDecorator_ShouldFailWhenUnorderedTxsDisabled(t *testing.T) {
 	suite := SetupTestSuite(t, true)
+	isd := ante.NewIncrementSequenceDecorator(suite.accountKeeper)
+	antehandler := sdk.ChainAnteDecorators(isd)
+
+	priv, _, _ := testdata.KeyTestPubAddr()
+	tx, err := suite.CreateTestUnorderedTx(suite.ctx, []cryptotypes.PrivKey{priv}, []uint64{0}, []uint64{0}, suite.ctx.ChainID(), signing.SignMode_SIGN_MODE_DIRECT, true, time.Now())
+	require.NoError(t, err)
+
+	_, err = antehandler(suite.ctx, tx, false)
+	require.ErrorContains(t, err, "unordered transactions are disabled")
+}
+
+func TestIncrementSequenceDecorator(t *testing.T) {
+	suite := SetupTestSuiteWithUnordered(t, true, true)
 	suite.txBuilder = suite.clientCtx.TxConfig.NewTxBuilder()
 
 	priv, _, addr := testdata.KeyTestPubAddr()
@@ -335,27 +439,76 @@ func TestIncrementSequenceDecorator(t *testing.T) {
 	suite.txBuilder.SetFeeAmount(feeAmount)
 	suite.txBuilder.SetGasLimit(gasLimit)
 
-	tx, err := suite.CreateTestTx(suite.ctx, privs, accNums, accSeqs, suite.ctx.ChainID(), signing.SignMode_SIGN_MODE_DIRECT)
-	require.NoError(t, err)
-
 	isd := ante.NewIncrementSequenceDecorator(suite.accountKeeper)
 	antehandler := sdk.ChainAnteDecorators(isd)
 
 	testCases := []struct {
-		ctx         sdk.Context
-		simulate    bool
-		expectedSeq uint64
+		name         string
+		ctx          sdk.Context
+		simulate     bool
+		createTx     func() sdk.Tx
+		expectSeqInc bool
 	}{
-		{suite.ctx.WithIsReCheckTx(true), false, 1},
-		{suite.ctx.WithIsCheckTx(true).WithIsReCheckTx(false), false, 2},
-		{suite.ctx.WithIsReCheckTx(true), false, 3},
-		{suite.ctx.WithIsReCheckTx(true), false, 4},
-		{suite.ctx.WithIsReCheckTx(true), true, 5},
+		{
+			"inc on recheck no sim",
+			suite.ctx.WithIsReCheckTx(true),
+			false,
+			func() sdk.Tx {
+				tx, err := suite.CreateTestTx(suite.ctx, privs, accNums, accSeqs, suite.ctx.ChainID(), signing.SignMode_SIGN_MODE_DIRECT)
+				require.NoError(t, err)
+				return tx
+			},
+			true,
+		},
+		{
+			"inc on no recheck, no sim",
+			suite.ctx.WithIsReCheckTx(false),
+			false,
+			func() sdk.Tx {
+				tx, err := suite.CreateTestTx(suite.ctx, privs, accNums, accSeqs, suite.ctx.ChainID(), signing.SignMode_SIGN_MODE_DIRECT)
+				require.NoError(t, err)
+				return tx
+			},
+			true,
+		},
+		{
+			"inc on recheck and sim",
+			suite.ctx.WithIsReCheckTx(true),
+			true,
+			func() sdk.Tx {
+				tx, err := suite.CreateTestTx(suite.ctx, privs, accNums, accSeqs, suite.ctx.ChainID(), signing.SignMode_SIGN_MODE_DIRECT)
+				require.NoError(t, err)
+				return tx
+			},
+			true,
+		},
+		{
+			"unordered tx should not inc sequence",
+			suite.ctx.WithIsReCheckTx(true),
+			true,
+			func() sdk.Tx {
+				tx, err := suite.CreateTestUnorderedTx(suite.ctx, privs, accNums, accSeqs, suite.ctx.ChainID(), signing.SignMode_SIGN_MODE_DIRECT, true, time.Now().Add(time.Hour))
+				require.NoError(t, err)
+				return tx
+			},
+			false,
+		},
 	}
 
 	for i, tc := range testCases {
-		_, err := antehandler(tc.ctx, tx, tc.simulate)
-		require.NoError(t, err, "unexpected error; tc #%d, %v", i, tc)
-		require.Equal(t, tc.expectedSeq, suite.accountKeeper.GetAccount(suite.ctx, addr).GetSequence())
+		t.Run(tc.name, func(t *testing.T) {
+			beforeSeq := suite.accountKeeper.GetAccount(suite.ctx, addr).GetSequence()
+
+			_, err := antehandler(tc.ctx, tc.createTx(), tc.simulate)
+			require.NoError(t, err, "unexpected error; tc #%d, %v", i, tc)
+
+			afterSeq := suite.accountKeeper.GetAccount(suite.ctx, addr).GetSequence()
+
+			if tc.expectSeqInc {
+				require.Equal(t, beforeSeq+1, afterSeq)
+			} else {
+				require.Equal(t, beforeSeq, afterSeq)
+			}
+		})
 	}
 }

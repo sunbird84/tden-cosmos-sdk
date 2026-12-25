@@ -2,21 +2,25 @@ package tx
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	errorsmod "cosmossdk.io/errors"
 	sdkmath "cosmossdk.io/math"
 
+	"github.com/cosmos/cosmos-sdk/client"
 	"github.com/cosmos/cosmos-sdk/codec"
 	"github.com/cosmos/cosmos-sdk/codec/legacy"
-	"github.com/cosmos/cosmos-sdk/codec/testutil"
+	codectestutil "github.com/cosmos/cosmos-sdk/codec/testutil"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
+	"github.com/cosmos/cosmos-sdk/testutil"
 	"github.com/cosmos/cosmos-sdk/testutil/testdata"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	"github.com/cosmos/cosmos-sdk/types/tx/signing"
+	authclient "github.com/cosmos/cosmos-sdk/x/auth/client"
 )
 
 func TestTxBuilder(t *testing.T) {
@@ -154,7 +158,7 @@ func TestBuilderValidateBasic(t *testing.T) {
 	// require to fail validation upon invalid fee
 	badFeeAmount := testdata.NewTestFeeAmount()
 	badFeeAmount[0].Amount = sdkmath.NewInt(-5)
-	txBuilder := newBuilder(testutil.CodecOptions{}.NewCodec())
+	txBuilder := newBuilder(codectestutil.CodecOptions{}.NewCodec())
 
 	var sig1, sig2 signing.SignatureV2
 	sig1 = signing.SignatureV2{
@@ -295,7 +299,7 @@ func TestBuilderFeePayer(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			// setup basic tx
-			txBuilder := newBuilder(testutil.CodecOptions{}.NewCodec())
+			txBuilder := newBuilder(codectestutil.CodecOptions{}.NewCodec())
 			err := txBuilder.SetMsgs(msgs...)
 			require.NoError(t, err)
 			txBuilder.SetGasLimit(200000)
@@ -321,7 +325,7 @@ func TestBuilderFeeGranter(t *testing.T) {
 	feeAmount := testdata.NewTestFeeAmount()
 	msgs := []sdk.Msg{msg1}
 
-	txBuilder := newBuilder(testutil.CodecOptions{}.NewCodec())
+	txBuilder := newBuilder(codectestutil.CodecOptions{}.NewCodec())
 	err := txBuilder.SetMsgs(msgs...)
 	require.NoError(t, err)
 	txBuilder.SetGasLimit(200000)
@@ -332,4 +336,119 @@ func TestBuilderFeeGranter(t *testing.T) {
 	// set fee granter
 	txBuilder.SetFeeGranter(addr1)
 	require.Equal(t, addr1.String(), sdk.AccAddress(txBuilder.GetTx().FeeGranter()).String())
+}
+
+func TestBuilderWithTimeoutTimestamp(t *testing.T) {
+	cdc := codectestutil.CodecOptions{}.NewCodec()
+	interfaceRegistry := cdc.InterfaceRegistry()
+	interfaceRegistry.SigningContext()
+
+	txConfig := NewTxConfig(cdc, DefaultSignModes)
+	txBuilder := txConfig.NewTxBuilder()
+	timeoutTimestamp := time.Unix(500, 200)
+	txBuilder.SetTimeoutTimestamp(timeoutTimestamp)
+	encodedTx, err := txConfig.TxJSONEncoder()(txBuilder.GetTx())
+	require.NoError(t, err)
+
+	file := testutil.WriteToNewTempFile(t, string(encodedTx))
+	clientCtx := client.Context{InterfaceRegistry: interfaceRegistry, TxConfig: txConfig}
+	decodedTx, err := authclient.ReadTxFromFile(clientCtx, file.Name())
+	require.NoError(t, err)
+
+	txBldr, err := txConfig.WrapTxBuilder(decodedTx)
+	require.NoError(t, err)
+
+	b := txBldr.(*wrapper)
+	require.True(t, b.tx.Body.TimeoutTimestamp.Equal(timeoutTimestamp))
+}
+
+func TestGetSigningTxData_NilPublicKey(t *testing.T) {
+	marshaler := codec.NewProtoCodec(codectypes.NewInterfaceRegistry())
+	w := newBuilder(marshaler)
+
+	_, pubkey, addr := testdata.KeyTestPubAddr()
+	require.NoError(t, w.SetMsgs(testdata.NewTestMsg(addr)))
+
+	// One signer provides a public key, the other omits it. A nil PublicKey is
+	// valid (the key can be omitted when already known, e.g. for some multisig
+	// sub-signers), and GetPubKeys already tolerates it. GetSigningTxData must
+	// convert the present key faithfully and not panic on the nil one.
+	withKey := signing.SignatureV2{
+		PubKey:   pubkey,
+		Data:     &signing.SingleSignatureData{SignMode: signing.SignMode_SIGN_MODE_DIRECT},
+		Sequence: 0,
+	}
+	withoutKey := signing.SignatureV2{
+		PubKey:   nil,
+		Data:     &signing.SingleSignatureData{SignMode: signing.SignMode_SIGN_MODE_DIRECT},
+		Sequence: 1,
+	}
+	require.NoError(t, w.SetSignatures(withKey, withoutKey))
+
+	require.NotPanics(t, func() {
+		td := w.GetSigningTxData()
+		require.Len(t, td.AuthInfo.SignerInfos, 2)
+
+		// The present key is converted faithfully.
+		src := w.tx.AuthInfo.SignerInfos[0].PublicKey
+		require.NotNil(t, td.AuthInfo.SignerInfos[0].PublicKey)
+		require.Equal(t, src.TypeUrl, td.AuthInfo.SignerInfos[0].PublicKey.TypeUrl)
+		require.Equal(t, src.Value, td.AuthInfo.SignerInfos[0].PublicKey.Value)
+
+		// The omitted key stays nil instead of triggering a panic.
+		require.Nil(t, td.AuthInfo.SignerInfos[1].PublicKey)
+	})
+}
+
+func TestGetSigningTxData_NilMultiBitarray(t *testing.T) {
+	marshaler := codec.NewProtoCodec(codectypes.NewInterfaceRegistry())
+	w := newBuilder(marshaler)
+
+	_, _, addr := testdata.KeyTestPubAddr()
+	require.NoError(t, w.SetMsgs(testdata.NewTestMsg(addr)))
+
+	// Inject a SignerInfo with ModeInfo_Multi whose Bitarray is nil — valid
+	// wire state that survives decoding if the field is omitted. Before the
+	// fix, adaptModeInfo would dereference nil and panic.
+	w.tx.AuthInfo.SignerInfos = []*txtypes.SignerInfo{
+		{
+			ModeInfo: &txtypes.ModeInfo{
+				Sum: &txtypes.ModeInfo_Multi_{
+					Multi: &txtypes.ModeInfo_Multi{
+						Bitarray: nil,
+					},
+				},
+			},
+		},
+	}
+
+	require.NotPanics(t, func() {
+		td := w.GetSigningTxData()
+		require.Len(t, td.AuthInfo.SignerInfos, 1)
+		require.Nil(t, td.AuthInfo.SignerInfos[0].ModeInfo.GetMulti().Bitarray)
+	})
+}
+
+func TestGetSigningTxData_NilModeInfoMulti(t *testing.T) {
+	marshaler := codec.NewProtoCodec(codectypes.NewInterfaceRegistry())
+	w := newBuilder(marshaler)
+
+	_, _, addr := testdata.KeyTestPubAddr()
+	require.NoError(t, w.SetMsgs(testdata.NewTestMsg(addr)))
+
+	w.tx.AuthInfo.SignerInfos = []*txtypes.SignerInfo{
+		{
+			ModeInfo: &txtypes.ModeInfo{
+				Sum: &txtypes.ModeInfo_Multi_{
+					Multi: nil,
+				},
+			},
+		},
+	}
+
+	require.NotPanics(t, func() {
+		td := w.GetSigningTxData()
+		require.Len(t, td.AuthInfo.SignerInfos, 1)
+		require.NotNil(t, td.AuthInfo.SignerInfos[0].ModeInfo.GetMulti())
+	})
 }

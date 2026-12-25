@@ -50,8 +50,9 @@ const (
 )
 
 var (
-	_                          Keyring = &keystore{}
-	maxPassphraseEntryAttempts         = 3
+	_                          Keyring       = &keystore{}
+	_                          KeyringWithDB = &keystore{}
+	maxPassphraseEntryAttempts               = 3
 )
 
 // Keyring exposes operations over a backend supported by github.com/99designs/keyring.
@@ -102,6 +103,13 @@ type Keyring interface {
 	Exporter
 
 	Migrator
+}
+
+type KeyringWithDB interface { //nolint: revive // we can ignore this, as this type is being used
+	Keyring
+
+	// Get the db keyring used in the keystore.
+	DB() keyring.Keyring
 }
 
 // Signer is implemented by key stores that want to provide signing capabilities.
@@ -181,7 +189,7 @@ func newKeyringGeneric(
 	case BackendPass:
 		db, err = keyring.Open(newPassBackendKeyringConfig(appName, rootDir, userInput))
 	default:
-		return nil, errorsmod.Wrap(ErrUnknownBacked, backend)
+		return nil, errorsmod.Wrap(ErrUnknownBackend, backend)
 	}
 
 	if err != nil {
@@ -202,7 +210,7 @@ func newKeystore(kr keyring.Keyring, cdc codec.Codec, backend string, opts ...Op
 	// Default options for keybase, these can be overwritten using the
 	// Option function
 	options := Options{
-		SupportedAlgos:       SigningAlgoList{hd.Secp256k1},
+		SupportedAlgos:       SigningAlgoList{hd.Secp256k1, hd.MlDsa65},
 		SupportedAlgosLedger: SigningAlgoList{hd.Secp256k1},
 	}
 
@@ -256,6 +264,11 @@ func (ks keystore) ExportPubKeyArmor(uid string) (string, error) {
 	}
 
 	return crypto.ArmorPubKeyBytes(bz, key.Type()), nil
+}
+
+// DB returns the db keyring used in the keystore
+func (ks keystore) DB() keyring.Keyring {
+	return ks.db
 }
 
 func (ks keystore) ExportPubKeyArmorByAddress(address sdk.Address) (string, error) {
@@ -321,6 +334,18 @@ func (ks keystore) ImportPrivKey(uid, armor, passphrase string) error {
 	return nil
 }
 
+// generatePrivKey runs the signing algorithm's key generator on raw bytes,
+// converting a panic from invalid input (e.g. a wrong-length ML-DSA-65 seed
+// supplied via import-hex) into a returned error instead of crashing.
+func generatePrivKey(algo SignatureAlgo, bz []byte) (priv types.PrivKey, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = errorsmod.Wrapf(sdkerrors.ErrInvalidRequest, "invalid private key bytes for %s: %v", algo.Name(), r)
+		}
+	}()
+	return algo.Generate()(bz), nil
+}
+
 func (ks keystore) ImportPrivKeyHex(uid, privKey, algoStr string) error {
 	if _, err := ks.Key(uid); err == nil {
 		return errorsmod.Wrap(ErrOverwriteKey, uid)
@@ -336,7 +361,10 @@ func (ks keystore) ImportPrivKeyHex(uid, privKey, algoStr string) error {
 	if err != nil {
 		return err
 	}
-	priv := algo.Generate()(decodedPriv)
+	priv, err := generatePrivKey(algo, decodedPriv)
+	if err != nil {
+		return err
+	}
 	_, err = ks.writeLocalKey(uid, priv)
 	if err != nil {
 		return err
@@ -517,7 +545,7 @@ func (ks keystore) KeyByAddress(address sdk.Address) (*Record, error) {
 }
 
 func wrapKeyNotFound(err error, msg string) error {
-	if err == keyring.ErrKeyNotFound {
+	if errors.Is(err, keyring.ErrKeyNotFound) {
 		return errorsmod.Wrap(sdkerrors.ErrKeyNotFound, msg)
 	}
 	return err
@@ -615,7 +643,7 @@ func SignWithLedger(k *Record, msg []byte, signMode signing.SignMode) (sig []byt
 
 	priv, err := ledger.NewPrivKeySecp256k1Unsafe(*path)
 	if err != nil {
-		return
+		return nil, nil, err
 	}
 	ledgerPubKey := priv.PubKey()
 	pubKey, err := k.GetPubKey()
@@ -627,11 +655,6 @@ func SignWithLedger(k *Record, msg []byte, signMode signing.SignMode) (sig []byt
 	}
 
 	switch signMode {
-	case signing.SignMode_SIGN_MODE_TEXTUAL:
-		sig, err = priv.Sign(msg)
-		if err != nil {
-			return nil, nil, err
-		}
 	case signing.SignMode_SIGN_MODE_LEGACY_AMINO_JSON:
 		sig, err = priv.SignLedgerAminoJSON(msg)
 		if err != nil {
@@ -762,7 +785,7 @@ func newRealPrompt(dir string, buf io.Reader) func(string) (string, error) {
 			}
 
 			if pass != reEnteredPass {
-				fmt.Fprintln(os.Stderr, "passphrase do not match")
+				fmt.Fprintln(os.Stderr, "passphrase does not match")
 				continue
 			}
 
@@ -877,7 +900,7 @@ func (ks keystore) writeOfflineKey(name string, pk types.PubKey) (*Record, error
 	return k, ks.writeRecord(k)
 }
 
-// writeMultisigKey investigate where thisf function is called maybe remove it
+// writeMultisigKey investigate where this function is called maybe remove it
 func (ks keystore) writeMultisigKey(name string, pk types.PubKey) (*Record, error) {
 	k, err := NewMultiRecord(name, pk)
 	if err != nil {
@@ -936,6 +959,10 @@ func (ks keystore) migrate(key string) (*Record, error) {
 	// 1. get the key.
 	item, err := ks.db.Get(key)
 	if err != nil {
+		if key == fmt.Sprintf(".%s", infoSuffix) {
+			return nil, errors.New("no key name or address provided; have you forgotten the --from flag?")
+		}
+
 		return nil, wrapKeyNotFound(err, key)
 	}
 

@@ -6,15 +6,15 @@ import (
 
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	cmttime "github.com/cometbft/cometbft/types/time"
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/mock/gomock"
 
-	"cosmossdk.io/log"
-	storetypes "cosmossdk.io/store/types"
+	"cosmossdk.io/log/v2"
 
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	"github.com/cosmos/cosmos-sdk/codec/address"
 	"github.com/cosmos/cosmos-sdk/runtime"
+	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	"github.com/cosmos/cosmos-sdk/testutil"
 	simtestutil "github.com/cosmos/cosmos-sdk/testutil/sims"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -137,6 +137,10 @@ func (s *TestSuite) TestKeeper() {
 	s.T().Log("verify removing non existing authorization returns error")
 	err = s.authzKeeper.DeleteGrant(ctx, granterAddr, granteeAddr, "abcd")
 	s.Require().Error(err)
+
+	s.T().Log("verify removing non existing authorization returns error with grant key in hex")
+	err = s.authzKeeper.DeleteGrant(ctx, granterAddr, granteeAddr, "abcd")
+	s.Require().Equal("failed to delete grant with key 0114a58856f0fd53bf058b4909a21aec019107ba610114a58856f0fd53bf058b4909a21aec019107ba610061626364: authorization not found", err.Error())
 }
 
 func (s *TestSuite) TestKeeperIter() {
@@ -148,8 +152,8 @@ func (s *TestSuite) TestKeeperIter() {
 	e := ctx.BlockTime().AddDate(1, 0, 0)
 	sendAuthz := banktypes.NewSendAuthorization(coins100, nil)
 
-	s.authzKeeper.SaveGrant(ctx, granteeAddr, granterAddr, sendAuthz, &e)
-	s.authzKeeper.SaveGrant(ctx, granteeAddr, granter2Addr, sendAuthz, &e)
+	s.Require().NoError(s.authzKeeper.SaveGrant(ctx, granteeAddr, granterAddr, sendAuthz, &e))
+	s.Require().NoError(s.authzKeeper.SaveGrant(ctx, granteeAddr, granter2Addr, sendAuthz, &e))
 
 	s.authzKeeper.IterateGrants(ctx, func(granter, grantee sdk.AccAddress, grant authz.Grant) bool {
 		s.Require().Equal(granteeAddr, grantee)
@@ -189,7 +193,7 @@ func (s *TestSuite) TestDispatchAction() {
 			"authorization not found",
 			func() sdk.Context {
 				// remove any existing authorizations
-				s.authzKeeper.DeleteGrant(s.ctx, granteeAddr, granterAddr, bankSendAuthMsgType)
+				_ = s.authzKeeper.DeleteGrant(s.ctx, granteeAddr, granterAddr, bankSendAuthMsgType)
 				return s.ctx
 			},
 			func() {},
@@ -378,7 +382,7 @@ func (s *TestSuite) TestDequeueAllGrantsQueue() {
 	require.NoError(err)
 
 	newCtx := s.ctx.WithBlockTime(exp.AddDate(1, 0, 0))
-	err = s.authzKeeper.DequeueAndDeleteExpiredGrants(newCtx)
+	err = s.authzKeeper.DequeueAndDeleteExpiredGrants(newCtx, authzmodule.MaxExpiredGrantsPerBlock)
 	require.NoError(err)
 
 	s.T().Log("verify expired grants are pruned from the state")
@@ -397,6 +401,46 @@ func (s *TestSuite) TestDequeueAllGrantsQueue() {
 	authzs, err = s.authzKeeper.GetAuthorizations(newCtx, granter, grantee)
 	require.NoError(err)
 	require.Len(authzs, 1)
+}
+
+func (s *TestSuite) TestDequeueAndDeleteExpiredGrantsCapsPerCall() {
+	require := s.Require()
+	addrs := s.addrs
+	exp := s.ctx.BlockTime().AddDate(0, 0, 1)
+	a := banktypes.SendAuthorization{SpendLimit: coins100}
+
+	// three grants sharing one expiration, between distinct granter/grantee pairs
+	pairs := [][2]sdk.AccAddress{
+		{addrs[0], addrs[1]},
+		{addrs[2], addrs[3]},
+		{addrs[4], addrs[5]},
+	}
+	for _, p := range pairs {
+		err := s.authzKeeper.SaveGrant(s.ctx, p[1], p[0], &a, &exp)
+		require.NoError(err)
+	}
+
+	newCtx := s.ctx.WithBlockTime(exp.AddDate(0, 0, 1))
+
+	remaining := func() int {
+		n := 0
+		for _, p := range pairs {
+			authzs, err := s.authzKeeper.GetAuthorizations(newCtx, p[1], p[0])
+			require.NoError(err)
+			n += len(authzs)
+		}
+		return n
+	}
+
+	// first call only prunes up to the limit, leaving the rest for the next call to resume
+	err := s.authzKeeper.DequeueAndDeleteExpiredGrants(newCtx, 2)
+	require.NoError(err)
+	require.Equal(1, remaining(), "expected exactly one grant left after pruning capped at 2 of 3")
+
+	// second call drains what's left
+	err = s.authzKeeper.DequeueAndDeleteExpiredGrants(newCtx, 2)
+	require.NoError(err)
+	require.Equal(0, remaining(), "expected no grants left after the backlog is fully drained")
 }
 
 func (s *TestSuite) TestGetAuthorization() {

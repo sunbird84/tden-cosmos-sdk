@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -63,7 +64,7 @@ var BcryptSecurityParameter uint32 = 12
 //-----------------------------------------------------------------
 // add armor
 
-// Armor the InfoBytes
+// ArmorInfoBytes returns the info from info bytes.
 func ArmorInfoBytes(bz []byte) string {
 	header := map[string]string{
 		headerType:    "Info",
@@ -73,7 +74,7 @@ func ArmorInfoBytes(bz []byte) string {
 	return EncodeArmor(blockTypeKeyInfo, header, bz)
 }
 
-// Armor the PubKeyBytes
+// ArmorPubKeyBytes return the pubkey from info bytes.
 func ArmorPubKeyBytes(bz []byte, algo string) string {
 	header := map[string]string{
 		headerVersion: "0.0.1",
@@ -88,7 +89,7 @@ func ArmorPubKeyBytes(bz []byte, algo string) string {
 //-----------------------------------------------------------------
 // remove armor
 
-// Unarmor the InfoBytes
+// UnarmorInfoBytes returns the info bytes from an armored string.
 func UnarmorInfoBytes(armorStr string) ([]byte, error) {
 	bz, header, err := unarmorBytes(armorStr, blockTypeKeyInfo)
 	if err != nil {
@@ -106,7 +107,7 @@ func UnarmorInfoBytes(armorStr string) ([]byte, error) {
 func UnarmorPubKeyBytes(armorStr string) (bz []byte, algo string, err error) {
 	bz, header, err := unarmorBytes(armorStr, blockTypePubKey)
 	if err != nil {
-		return nil, "", fmt.Errorf("couldn't unarmor bytes: %v", err)
+		return nil, "", fmt.Errorf("couldn't unarmor bytes: %w", err)
 	}
 
 	switch header[headerVersion] {
@@ -129,21 +130,21 @@ func UnarmorPubKeyBytes(armorStr string) (bz []byte, algo string, err error) {
 func unarmorBytes(armorStr, blockType string) (bz []byte, header map[string]string, err error) {
 	bType, header, bz, err := DecodeArmor(armorStr)
 	if err != nil {
-		return
+		return bz, header, err
 	}
 
 	if bType != blockType {
 		err = fmt.Errorf("unrecognized armor type %q, expected: %q", bType, blockType)
-		return
+		return bz, header, err
 	}
 
-	return
+	return bz, header, err
 }
 
 //-----------------------------------------------------------------
 // encrypt/decrypt with armor
 
-// Encrypt and armor the private key.
+// EncryptArmorPrivKey encrypts and armors the private key.
 func EncryptArmorPrivKey(privKey cryptotypes.PrivKey, passphrase, algo string) string {
 	saltBytes, encBytes := encryptPrivKey(privKey, passphrase)
 	header := map[string]string{
@@ -171,7 +172,7 @@ func encryptPrivKey(privKey cryptotypes.PrivKey, passphrase string) (saltBytes, 
 		panic(errorsmod.Wrap(err, "error generating cypher from key"))
 	}
 
-	nonce := make([]byte, aead.NonceSize(), aead.NonceSize()+len(privKeyBytes)+aead.Overhead()) // Nonce is fixed to maintain consistency, each key is generated  at every encryption using a random salt.
+	nonce := make([]byte, aead.NonceSize(), aead.NonceSize()+len(privKeyBytes)+aead.Overhead()) // Nonce is fixed to maintain consistency, each key is generated at every encryption using a random salt.
 
 	encBytes = aead.Seal(nil, nonce, privKeyBytes, nil)
 
@@ -242,7 +243,7 @@ func decryptPrivKey(saltBytes, encBytes []byte, passphrase, kdf string) (privKey
 		key = crypto.Sha256(key) // Get 32 bytes
 		privKeyBytes, err = xsalsa20symmetric.DecryptSymmetric(encBytes, key)
 
-		if err == xsalsa20symmetric.ErrCiphertextDecrypt {
+		if errors.Is(err, xsalsa20symmetric.ErrCiphertextDecrypt) {
 			return privKey, sdkerrors.ErrWrongPassword
 		}
 	default:
@@ -263,19 +264,22 @@ func EncodeArmor(blockType string, headers map[string]string, data []byte) strin
 	buf := new(bytes.Buffer)
 	w, err := armor.Encode(buf, blockType, headers)
 	if err != nil {
-		panic(fmt.Errorf("could not encode ascii armor: %s", err))
+		panic(fmt.Errorf("could not encode ascii armor: %w", err))
 	}
 	_, err = w.Write(data)
 	if err != nil {
-		panic(fmt.Errorf("could not encode ascii armor: %s", err))
+		panic(fmt.Errorf("could not encode ascii armor: %w", err))
 	}
 	err = w.Close()
 	if err != nil {
-		panic(fmt.Errorf("could not encode ascii armor: %s", err))
+		panic(fmt.Errorf("could not encode ascii armor: %w", err))
 	}
 	return buf.String()
 }
 
+// © 2026 sunbird84
+// DecodeArmor 使用有界且严格的格式校验解析 ASCII armor 数据块（包含头部限制、行长检查与 CRC-24 校验）。
+// DecodeArmor decodes an ASCII armor block with bounded size and strict header, line-length, and CRC-24 checks.
 func DecodeArmor(armorStr string) (blockType string, headers map[string]string, data []byte, err error) {
 	const maxArmorSize = 1 << 20
 	if len(armorStr) == 0 {
@@ -355,7 +359,18 @@ func DecodeArmor(armorStr string) (blockType string, headers map[string]string, 
 			foundEnd = true
 			lineIndex++
 		default:
-			if line == "" || len(line) > 96 {
+			// © 2026 sunbird84
+			// OpenPGP armor.Encode 在空负载时会输出 header 分隔空行与 blockEnd("\n=") 产生的单个空行；
+			// 仅当正文为空且下一行紧接 CRC-24 校验行时跳过该单个空行，其余空行一律拒绝。
+			// OpenPGP armor.Encode emits a single blank line before "\n=" for empty payloads;
+			// skip it only when the body is empty and the very next line is a CRC-24 checksum line.
+			if line == "" {
+				if body.Len() == 0 && lineIndex+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[lineIndex+1]), "=") {
+					continue
+				}
+				return "", nil, nil, armorCorrupt()
+			}
+			if len(line) > 96 {
 				return "", nil, nil, armorCorrupt()
 			}
 			body.WriteString(line)
@@ -363,7 +378,10 @@ func DecodeArmor(armorStr string) (blockType string, headers map[string]string, 
 		}
 		break
 	}
-	if !foundEnd || body.Len() == 0 {
+	// © 2026 sunbird84
+	// 允许带合法 RFC 4880 CRC-24 校验行的空负载块正常解码，同时拒绝既无正文又无 CRC 的残缺块。
+	// Allow valid empty-payload blocks carrying an RFC 4880 CRC-24 line while still rejecting truncated blocks with neither body nor CRC.
+	if !foundEnd || (body.Len() == 0 && expectedCRC == nil) {
 		return "", nil, nil, armorCorrupt()
 	}
 	for ; lineIndex < len(lines); lineIndex++ {

@@ -6,13 +6,14 @@ import (
 	"math"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	"github.com/stretchr/testify/require"
 
-	"cosmossdk.io/log"
+	"cosmossdk.io/log/v2"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/mempool"
@@ -119,7 +120,7 @@ func (s *MempoolTestSuite) TestPriorityNonceTxOrderWithAdapter() {
 			for i, ts := range tt.txs {
 				tx := testTx{id: i, priority: int64(ts.p), nonce: uint64(ts.n), address: ts.a}
 				c := ctx.WithPriority(tx.priority)
-				err := pool.Insert(c, tx)
+				err := pool.Insert(c, tx, mempool.InsertOption{})
 				require.NoError(t, err)
 			}
 
@@ -319,7 +320,7 @@ func (s *MempoolTestSuite) TestPriorityNonceTxOrder() {
 			for i, ts := range tt.txs {
 				tx := testTx{id: i, priority: int64(ts.p), nonce: uint64(ts.n), address: ts.a}
 				c := ctx.WithPriority(tx.priority)
-				err := pool.Insert(c, tx)
+				err := pool.Insert(c, tx, mempool.InsertOption{})
 				require.NoError(t, err)
 			}
 
@@ -381,14 +382,14 @@ func (s *MempoolTestSuite) TestIterator() {
 			for i, ts := range tt.txs {
 				tx := testTx{id: i, priority: int64(ts.p), nonce: uint64(ts.n), address: ts.a}
 				c := ctx.WithPriority(tx.priority)
-				err := pool.Insert(c, tx)
+				err := pool.Insert(c, tx, mempool.InsertOption{})
 				require.NoError(t, err)
 			}
 
 			// iterate through txs
 			iterator := pool.Select(ctx, nil)
 			for iterator != nil {
-				tx := iterator.Tx().(testTx)
+				tx := iterator.Tx().Tx.(testTx)
 				require.Equal(t, tt.txs[tx.id].p, int(tx.priority))
 				require.Equal(t, tt.txs[tx.id].n, int(tx.nonce))
 				require.Equal(t, tt.txs[tx.id].a, tx.address)
@@ -437,7 +438,7 @@ func (s *MempoolTestSuite) TestIteratorConcurrency() {
 			for i, ts := range tt.txs {
 				tx := testTx{id: i, priority: int64(ts.p), nonce: uint64(ts.n), address: ts.a}
 				c := ctx.WithPriority(tx.priority)
-				err := pool.Insert(c, tx)
+				err := pool.Insert(c, tx, mempool.InsertOption{})
 				require.NoError(t, err)
 			}
 
@@ -457,15 +458,15 @@ func (s *MempoolTestSuite) TestIteratorConcurrency() {
 						id++
 						tx := testTx{id: id, priority: int64(rand.Intn(100)), nonce: uint64(id), address: sa}
 						c := ctx.WithPriority(tx.priority)
-						err := pool.Insert(c, tx)
+						err := pool.Insert(c, tx, mempool.InsertOption{})
 						require.NoError(t, err)
 					}
 				}
 			}()
 
 			var i int
-			pool.SelectBy(ctx, nil, func(memTx sdk.Tx) bool {
-				tx := memTx.(testTx)
+			pool.SelectBy(ctx, nil, func(memTx mempool.PooledTx) bool {
+				tx := memTx.Tx.(testTx)
 				if tx.id < len(tt.txs) {
 					require.Equal(t, tt.txs[tx.id].p, int(tx.priority))
 					require.Equal(t, tt.txs[tx.id].n, int(tx.nonce))
@@ -497,7 +498,7 @@ func (s *MempoolTestSuite) TestPriorityTies() {
 		{p: 10, n: 2, a: sa},
 	}
 
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		s.mempool = mempool.DefaultPriorityMempool()
 		var shuffled []txSpec
 		for _, t := range txSet {
@@ -513,7 +514,7 @@ func (s *MempoolTestSuite) TestPriorityTies() {
 		for id, ts := range shuffled {
 			tx := testTx{priority: int64(ts.p), nonce: uint64(ts.n), address: ts.a, id: id}
 			c := ctx.WithPriority(tx.priority)
-			err := s.mempool.Insert(c, tx)
+			err := s.mempool.Insert(c, tx, mempool.InsertOption{})
 			s.NoError(err)
 		}
 		selected := fetchTxs(s.mempool.Select(ctx, nil), 1000)
@@ -528,7 +529,7 @@ func (s *MempoolTestSuite) TestPriorityTies() {
 }
 
 func (s *MempoolTestSuite) TestRandomTxOrderManyTimes() {
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		s.Run("TestRandomGeneratedTxs", func() {
 			s.TestRandomGeneratedTxs()
 		})
@@ -541,10 +542,8 @@ func (s *MempoolTestSuite) TestRandomTxOrderManyTimes() {
 // validateOrder checks that the txs are ordered by priority and nonce
 // in O(n^2) time by checking each tx against all the other txs
 func validateOrder(mtxs []sdk.Tx) error {
-	iterations := 0
 	var itxs []txSpec
 	for i, mtx := range mtxs {
-		iterations++
 		tx := mtx.(testTx)
 		itxs = append(itxs, txSpec{p: int(tx.priority), n: int(tx.nonce), a: tx.address, i: i})
 	}
@@ -557,7 +556,6 @@ func validateOrder(mtxs []sdk.Tx) error {
 
 	for _, a := range itxs {
 		for _, b := range itxs {
-			iterations++
 			// when b is before a
 
 			// when a is before b
@@ -575,7 +573,6 @@ func validateOrder(mtxs []sdk.Tx) error {
 					// find a tx with same sender as b and lower nonce
 					found := false
 					for _, c := range itxs {
-						iterations++
 						if c.a.Equals(b.a) && c.n < b.n && c.p <= a.p {
 							found = true
 							break
@@ -616,7 +613,7 @@ func (s *MempoolTestSuite) TestRandomGeneratedTxs() {
 	for _, otx := range generated {
 		tx := testTx{id: otx.id, priority: otx.priority, nonce: otx.nonce, address: otx.address}
 		c := ctx.WithPriority(tx.priority)
-		err := mp.Insert(c, tx)
+		err := mp.Insert(c, tx, mempool.InsertOption{})
 		require.NoError(t, err)
 	}
 
@@ -657,7 +654,7 @@ func (s *MempoolTestSuite) TestRandomWalkTxs() {
 	for _, otx := range shuffled {
 		tx := testTx{id: otx.id, priority: otx.priority, nonce: otx.nonce, address: otx.address}
 		c := ctx.WithPriority(tx.priority)
-		err := mp.Insert(c, tx)
+		err := mp.Insert(c, tx, mempool.InsertOption{})
 		require.NoError(t, err)
 	}
 
@@ -667,7 +664,7 @@ func (s *MempoolTestSuite) TestRandomWalkTxs() {
 	require.Equal(t, len(ordered), len(selected))
 	var orderedStr, selectedStr string
 
-	for i := 0; i < s.numTxs; i++ {
+	for i := range s.numTxs {
 		otx := ordered[i]
 		stx := selected[i].(testTx)
 		orderedStr = fmt.Sprintf("%s\n%s, %d, %d; %d",
@@ -697,7 +694,7 @@ func genRandomTxs(seed int64, countTx, countAccount int) (res []testTx) {
 		accountNonces[account.Address.String()] = 0
 	}
 
-	for i := 0; i < countTx; i++ {
+	for i := range countTx {
 		addr := accounts[r.Intn(countAccount)].Address
 		priority := int64(r.Intn(maxPriority + 1))
 		nonce := accountNonces[addr.String()]
@@ -831,7 +828,7 @@ func TestPriorityNonceMempool_NextSenderTx(t *testing.T) {
 
 	for i, tx := range txs {
 		c := ctx.WithPriority(tx.priority)
-		require.NoError(t, mp.Insert(c, tx))
+		require.NoError(t, mp.Insert(c, tx, mempool.InsertOption{}))
 		require.Equal(t, i+1, mp.CountTx())
 	}
 
@@ -841,6 +838,63 @@ func TestPriorityNonceMempool_NextSenderTx(t *testing.T) {
 	tx = mp.NextSenderTx(accA.String())
 	require.NotNil(t, tx)
 	require.Equal(t, txs[0], tx)
+}
+
+func TestNextSenderTx_ConcurrentAccess(t *testing.T) {
+	ctx := sdk.NewContext(nil, cmtproto.Header{}, false, log.NewNopLogger())
+	account := simtypes.RandomAccounts(rand.New(rand.NewSource(2)), 1)[0].Address
+	mp := mempool.DefaultPriorityMempool()
+
+	const iterations = 1000
+
+	var (
+		wg       sync.WaitGroup
+		panicVal atomic.Value
+		stopCh   = make(chan struct{})
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			tx := testTx{
+				id:       i,
+				priority: int64(i%5 + 1),
+				nonce:    uint64(i + 1),
+				address:  account,
+			}
+			if err := mp.Insert(ctx.WithPriority(tx.priority), tx, mempool.InsertOption{}); err != nil {
+				panic(err)
+			}
+		}
+		close(stopCh)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							panicVal.Store(r)
+						}
+					}()
+					_ = mp.NextSenderTx(account.String())
+				}()
+			}
+		}
+	}()
+
+	wg.Wait()
+
+	if v := panicVal.Load(); v != nil {
+		t.Fatalf("NextSenderTx panicked under concurrent access: %v", v)
+	}
 }
 
 func TestNextSenderTx_TxLimit(t *testing.T) {
@@ -872,14 +926,14 @@ func TestNextSenderTx_TxLimit(t *testing.T) {
 	)
 	for i, tx := range txs {
 		c := ctx.WithPriority(tx.priority)
-		require.NoError(t, mp.Insert(c, tx))
+		require.NoError(t, mp.Insert(c, tx, mempool.InsertOption{}))
 		require.Equal(t, i+1, mp.CountTx())
 	}
 
 	mp = mempool.DefaultPriorityMempool()
 	for i, tx := range txs {
 		c := ctx.WithPriority(tx.priority)
-		require.NoError(t, mp.Insert(c, tx))
+		require.NoError(t, mp.Insert(c, tx, mempool.InsertOption{}))
 		require.Equal(t, i+1, mp.CountTx())
 	}
 
@@ -893,7 +947,7 @@ func TestNextSenderTx_TxLimit(t *testing.T) {
 	)
 	for i, tx := range txs {
 		c := ctx.WithPriority(tx.priority)
-		err := mp.Insert(c, tx)
+		err := mp.Insert(c, tx, mempool.InsertOption{})
 		if i < 3 {
 			require.NoError(t, err)
 			require.Equal(t, i+1, mp.CountTx())
@@ -913,37 +967,43 @@ func TestNextSenderTx_TxLimit(t *testing.T) {
 	)
 	for _, tx := range txs {
 		c := ctx.WithPriority(tx.priority)
-		err := mp.Insert(c, tx)
+		err := mp.Insert(c, tx, mempool.InsertOption{})
 		require.NoError(t, err)
 		require.Equal(t, 0, mp.CountTx())
 	}
 }
 
 func TestNextSenderTx_TxReplacement(t *testing.T) {
-	accounts := simtypes.RandomAccounts(rand.New(rand.NewSource(0)), 1)
+	accounts := simtypes.RandomAccounts(rand.New(rand.NewSource(0)), 2)
 	ctx := sdk.NewContext(nil, cmtproto.Header{}, false, log.NewNopLogger())
 	sa := accounts[0].Address
+	sb := accounts[1].Address
 
 	txs := []testTx{
 		{priority: 20, nonce: 1, address: sa},
-		{priority: 15, nonce: 1, address: sa}, // priority is less than the first Tx, failed tx replacement when the option enabled.
-		{priority: 23, nonce: 1, address: sa}, // priority is not 20% more than the first Tx, failed tx replacement when the option enabled.
+		{priority: 15, nonce: 1, address: sa}, // priority is less than the first Tx, failed tx replacement when the option is enabled.
+		{priority: 23, nonce: 1, address: sa}, // priority is not 20% more than the first Tx, failed tx replacement when the option is enabled.
 		{priority: 24, nonce: 1, address: sa}, // priority is 20% more than the first Tx, the first tx will be replaced.
+		{priority: 10, nonce: 1, address: sb}, // add a second tx
+		{priority: 25, nonce: 1, address: sb}, // replace the second tx
 	}
 
 	// test Priority with default mempool
 	mp := mempool.DefaultPriorityMempool()
-	for _, tx := range txs {
+	for i, tx := range txs {
 		c := ctx.WithPriority(tx.priority)
-		require.NoError(t, mp.Insert(c, tx))
-		require.Equal(t, 1, mp.CountTx())
-
-		iter := mp.Select(ctx, nil)
-		require.Equal(t, tx, iter.Tx())
+		require.NoError(t, mp.Insert(c, tx, mempool.InsertOption{}))
+		if i > 3 {
+			require.Equal(t, 2, mp.CountTx())
+		} else {
+			require.Equal(t, 1, mp.CountTx())
+			iter := mp.Select(ctx, nil)
+			require.Equal(t, tx, iter.Tx().Tx)
+		}
 	}
 
 	// test Priority with TxReplacement
-	// we set a TestTxReplacement rule which the priority of the new Tx must be 20% more than the priority of the old Tx
+	// we set a TestTxReplacement rule where the priority of the new Tx must be 20% more than the priority of the old Tx
 	// otherwise, the Insert will return error
 	feeBump := 20
 	mp = mempool.NewPriorityMempool(
@@ -957,22 +1017,86 @@ func TestNextSenderTx_TxReplacement(t *testing.T) {
 		},
 	)
 
+	checkNextSenderTx := func(sender string, expected testTx) {
+		nextTx := mp.NextSenderTx(sender)
+		require.Equal(t, expected, nextTx)
+	}
+
 	c := ctx.WithPriority(txs[0].priority)
-	require.NoError(t, mp.Insert(c, txs[0]))
+	require.NoError(t, mp.Insert(c, txs[0], mempool.InsertOption{}))
 	require.Equal(t, 1, mp.CountTx())
+	checkNextSenderTx(sa.String(), txs[0])
 
 	c = ctx.WithPriority(txs[1].priority)
-	require.Error(t, mp.Insert(c, txs[1]))
+	require.Error(t, mp.Insert(c, txs[1], mempool.InsertOption{}))
 	require.Equal(t, 1, mp.CountTx())
+	checkNextSenderTx(sa.String(), txs[0])
 
 	c = ctx.WithPriority(txs[2].priority)
-	require.Error(t, mp.Insert(c, txs[2]))
+	require.Error(t, mp.Insert(c, txs[2], mempool.InsertOption{}))
 	require.Equal(t, 1, mp.CountTx())
+	checkNextSenderTx(sa.String(), txs[0])
 
 	c = ctx.WithPriority(txs[3].priority)
-	require.NoError(t, mp.Insert(c, txs[3]))
+	require.NoError(t, mp.Insert(c, txs[3], mempool.InsertOption{}))
 	require.Equal(t, 1, mp.CountTx())
+	checkNextSenderTx(sa.String(), txs[3])
+
+	c = ctx.WithPriority(txs[4].priority)
+	require.NoError(t, mp.Insert(c, txs[4], mempool.InsertOption{}))
+	require.Equal(t, 2, mp.CountTx())
+	checkNextSenderTx(sb.String(), txs[4])
+
+	c = ctx.WithPriority(txs[5].priority)
+	require.NoError(t, mp.Insert(c, txs[5], mempool.InsertOption{}))
+	require.Equal(t, 2, mp.CountTx())
+	checkNextSenderTx(sb.String(), txs[5])
 
 	iter := mp.Select(ctx, nil)
-	require.Equal(t, txs[3], iter.Tx())
+	require.Equal(t, txs[5], iter.Tx().Tx)
+}
+
+func TestPriorityNonceMempool_UnorderedTx_FailsForSequence(t *testing.T) {
+	mp := mempool.DefaultPriorityMempool()
+	accounts := simtypes.RandomAccounts(rand.New(rand.NewSource(0)), 1)
+	tx := testTx{id: 1, priority: 0, address: accounts[0].Address, nonce: 1, unordered: true}
+	err := mp.Insert(sdk.NewContext(nil, cmtproto.Header{}, false, log.NewNopLogger()), tx, mempool.InsertOption{})
+	require.ErrorContains(t, err, "unordered txs must not have sequence set")
+}
+
+func TestPriorityNonceMempool_UnorderedTx(t *testing.T) {
+	ctx := sdk.NewContext(nil, cmtproto.Header{}, false, log.NewNopLogger())
+	accounts := simtypes.RandomAccounts(rand.New(rand.NewSource(0)), 2)
+	sa := accounts[0].Address
+	sb := accounts[1].Address
+
+	mp := mempool.DefaultPriorityMempool()
+
+	now := time.Now()
+	oneHour := now.Add(1 * time.Hour)
+	thirtyMin := now.Add(30 * time.Minute)
+	twoHours := now.Add(2 * time.Hour)
+	fifteenMin := now.Add(15 * time.Minute)
+
+	txs := []testTx{
+		{id: 1, priority: 0, address: sa, timeout: &thirtyMin, unordered: true},
+		{id: 0, priority: 0, address: sa, timeout: &oneHour, unordered: true},
+		{id: 3, priority: 0, address: sb, timeout: &fifteenMin, unordered: true},
+		{id: 2, priority: 0, address: sb, timeout: &twoHours, unordered: true},
+	}
+
+	for _, tx := range txs {
+		c := ctx.WithPriority(tx.priority)
+		require.NoError(t, mp.Insert(c, tx, mempool.InsertOption{}))
+	}
+
+	require.Equal(t, 4, mp.CountTx())
+
+	orderedTxs := fetchTxs(mp.Select(ctx, nil), 100000)
+	require.Equal(t, len(txs), len(orderedTxs))
+
+	// check order
+	for i, tx := range orderedTxs {
+		require.Equal(t, txs[i].id, tx.(testTx).id)
+	}
 }
