@@ -1,6 +1,6 @@
 module cosmossdk.io/tools/confix
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/cosmos/cosmos-sdk v0.55.0

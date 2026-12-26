@@ -1,6 +1,6 @@
 module cosmossdk.io/core
 
-go 1.26.11
+go 1.26.12
 
 require (
 	cosmossdk.io/api v1.1.0

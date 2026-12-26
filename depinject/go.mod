@@ -1,6 +1,6 @@
 module cosmossdk.io/depinject
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/cosmos/cosmos-proto v1.0.0-beta.5

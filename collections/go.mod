@@ -1,6 +1,6 @@
 module cosmossdk.io/collections
 
-go 1.26.11
+go 1.26.12
 
 require (
 	cosmossdk.io/schema v1.1.0

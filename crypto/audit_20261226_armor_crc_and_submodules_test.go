@@ -112,16 +112,8 @@ func TestAudit20261226GoVersionSubmodulesAndCI(t *testing.T) {
 	require.True(t, ok)
 	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), ".."))
 
-	// 1. Root go.mod and store/go.mod must pin go 1.26.12.
-	for _, rel := range []string{"go.mod", filepath.Join("store", "go.mod")} {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, rel))
-		require.NoError(t, err)
-		text := string(raw)
-		require.Contains(t, text, "go 1.26.12", "%s must declare go 1.26.12", rel)
-		require.NotContains(t, text, "go 1.26.11", "%s must not keep stale go 1.26.11", rel)
-	}
-
-	// 2. Zero go.mod or go.sum files across the entire repo may reference cometbft v0.40.0.
+	// 1 & 2. Every go.mod across root, store, and all submodules must pin go 1.26.12 (zero go 1.26.11),
+	// zero cometbft v0.40.0, and zero go-jose/v4 v4.1.4 (any module requiring go-jose/v4 must pin v4.1.9).
 	goModCount := 0
 	err := filepath.WalkDir(repoRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -145,17 +137,25 @@ func TestAudit20261226GoVersionSubmodulesAndCI(t *testing.T) {
 		content := string(raw)
 		require.NotContains(t, content, "github.com/cometbft/cometbft v0.40.0",
 			"%s still references vulnerable cometbft v0.40.0", rel)
+		require.NotContains(t, content, "github.com/go-jose/go-jose/v4 v4.1.4",
+			"%s still references vulnerable go-jose/v4 v4.1.4", rel)
 		if base == "go.mod" {
 			goModCount++
+			require.Contains(t, content, "go 1.26.12", "%s must declare go 1.26.12", rel)
+			require.NotContains(t, content, "go 1.26.11", "%s must not keep stale go 1.26.11", rel)
 			if strings.Contains(content, "github.com/cometbft/cometbft ") {
 				require.Contains(t, content, "github.com/cometbft/cometbft v0.40.1",
 					"%s must pin github.com/cometbft/cometbft v0.40.1", rel)
+			}
+			if strings.Contains(content, "github.com/go-jose/go-jose/v4 ") {
+				require.Contains(t, content, "github.com/go-jose/go-jose/v4 v4.1.9",
+					"%s must pin github.com/go-jose/go-jose/v4 v4.1.9", rel)
 			}
 		}
 		return nil
 	})
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, goModCount, 15, "expected root, store, and submodule go.mod files")
+	require.GreaterOrEqual(t, goModCount, 23, "expected root, store, and all 21 submodule go.mod files")
 
 	// 3. Public CI workflow must exist and enforce Go 1.26.12, zero cometbft v0.40.0, crypto/ante/store tests, and no || true.
 	ciPath := filepath.Join(repoRoot, ".github", "workflows", "ci.yml")

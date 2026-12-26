@@ -1,6 +1,6 @@
 module cosmossdk.io/tests/systemtests
 
-go 1.26.11
+go 1.26.12
 
 // always use latest versions in tests
 replace github.com/cosmos/cosmos-sdk => ../..
