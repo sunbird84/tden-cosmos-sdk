@@ -1,6 +1,6 @@
 module github.com/cosmos/cosmos-sdk/store/v2
 
-go 1.26.11
+go 1.26.12
 
 require (
 	cosmossdk.io/errors v1.1.0

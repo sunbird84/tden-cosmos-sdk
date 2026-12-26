@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	cosmossdk.io/log/v2 v2.1.0
-	github.com/cometbft/cometbft v0.40.0
+	github.com/cometbft/cometbft v0.40.1
 	github.com/cometbft/cometbft-db v1.0.4
 	github.com/cosmos/cosmos-sdk v0.55.0
 	github.com/fsnotify/fsnotify v1.10.1

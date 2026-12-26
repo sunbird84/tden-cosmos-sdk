@@ -379,9 +379,9 @@ func DecodeArmor(armorStr string) (blockType string, headers map[string]string, 
 		break
 	}
 	// © 2026 sunbird84
-	// 允许带合法 RFC 4880 CRC-24 校验行的空负载块正常解码，同时拒绝既无正文又无 CRC 的残缺块。
-	// Allow valid empty-payload blocks carrying an RFC 4880 CRC-24 line while still rejecting truncated blocks with neither body nor CRC.
-	if !foundEnd || (body.Len() == 0 && expectedCRC == nil) {
+	// 强制要求所有 armor 块（含空负载与非空负载）都携带结束标记与合法 RFC 4880 CRC-24 校验行。
+	// Require both an end marker and a valid RFC 4880 CRC-24 checksum line on all armor blocks (empty and non-empty).
+	if !foundEnd || expectedCRC == nil {
 		return "", nil, nil, armorCorrupt()
 	}
 	for ; lineIndex < len(lines); lineIndex++ {
@@ -394,12 +394,10 @@ func DecodeArmor(armorStr string) (blockType string, headers map[string]string, 
 	if err != nil {
 		return "", nil, nil, armorCorrupt()
 	}
-	if expectedCRC != nil {
-		crc := armorCRC24(0xb704ce, data) & 0xffffff
-		actual := []byte{byte(crc >> 16), byte(crc >> 8), byte(crc)}
-		if !bytes.Equal(actual, expectedCRC) {
-			return "", nil, nil, armorCorrupt()
-		}
+	crc := armorCRC24(0xb704ce, data) & 0xffffff
+	actual := []byte{byte(crc >> 16), byte(crc >> 8), byte(crc)}
+	if !bytes.Equal(actual, expectedCRC) {
+		return "", nil, nil, armorCorrupt()
 	}
 	return blockType, headers, data, nil
 }
